@@ -49,6 +49,18 @@ kind there: a personal workspace, a worktree of the default branch, or the
 project's checkout on that machine. It does not see the requester's
 uncommitted changes, and the project needs a source on that machine.
 
+## Running in another project
+
+For work in a different project than the requester's (say, a cross-repo check
+from a personal-workspace thread), the tool takes an optional `project` and the
+CLI takes `--project`: a project id or an unambiguous name, case-insensitive
+(see `bb project list`). The specialist then runs in that project's default
+workspace (its base checkout), still as the requester's child thread. It does
+not see the requester's uncommitted changes. Naming the requester's own project
+changes nothing. `project` cannot be combined with `thread`. Plugins calling
+the `specialists_handoff` RPC pass the target `projectId` with a null
+`environmentId` and no `parentThreadId` instead.
+
 ## What a mention does
 
 1. The `@` menu in the composer lists specialists under **Specialists**.

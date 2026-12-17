@@ -183,13 +183,18 @@ function handoffPrompt(
   parentThreadId: string | null,
   requestedBy: string | null = null,
   machineName: string | null = null,
+  projectName: string | null = null,
 ): string {
+  const requester =
+    parentThreadId !== null ? `Thread ${parentThreadId}` : (requestedBy ?? "A user");
   const from =
     machineName !== null
-      ? `${parentThreadId !== null ? `Thread ${parentThreadId}` : (requestedBy ?? "A user")} handed you the task below. You run on the machine "${machineName}", in a fresh workspace there, so you do not see the requester's uncommitted changes.`
-      : parentThreadId !== null
-        ? `Thread ${parentThreadId} handed you the task below. You share its workspace, so its files and uncommitted changes are visible to you.`
-        : `${requestedBy ?? "A user"} handed you the task below.`;
+      ? `${requester} handed you the task below. You run on the machine "${machineName}", in a fresh workspace there, so you do not see the requester's uncommitted changes.`
+      : projectName !== null
+        ? `${requester} handed you the task below. You run in the project "${projectName}"'s base checkout, not the requester's workspace, so you do not see the requester's uncommitted changes.`
+        : parentThreadId !== null
+          ? `Thread ${parentThreadId} handed you the task below. You share its workspace, so its files and uncommitted changes are visible to you.`
+          : `${requestedBy ?? "A user"} handed you the task below.`;
   return [
     specialist.prompt,
     "---",
@@ -312,6 +317,24 @@ export default async function plugin(bb: BbPluginApi) {
     );
   }
 
+  /** Resolves a project id or unambiguous name (case-insensitive), personal included. */
+  async function resolveProject(raw: string): Promise<{ id: string; name: string }> {
+    const projects = await bb.sdk.projects.list({ includePersonal: true });
+    const exact = projects.find((project) => project.id === raw);
+    if (exact) return { id: exact.id, name: exact.name };
+    const needle = raw.trim().toLowerCase();
+    const named = projects.filter((project) => project.name.toLowerCase() === needle);
+    if (named.length === 1) return { id: named[0]!.id, name: named[0]!.name };
+    const available = projects
+      .map((project) => `${project.name} (${project.id})`)
+      .join(", ");
+    throw new Error(
+      named.length > 1
+        ? `More than one project is named "${raw}". Use its id: ${available}.`
+        : `No project "${raw}". Available: ${available}.`,
+    );
+  }
+
   /** Spawns the specialist's thread and returns its id. */
   async function handoff(args: {
     specialist: Specialist;
@@ -324,6 +347,12 @@ export default async function plugin(bb: BbPluginApi) {
     override?: ModelOverride;
     /** Machine id or name for this handoff; overrides the specialist's. */
     machine?: string;
+    /**
+     * Project id or name to run in. When it differs from the parent's (or the
+     * given) project, the specialist runs in that project's default
+     * workspace instead of sharing the requester's.
+     */
+    project?: string;
     /** Another plugin reports the result, as a parent thread would. */
     reportedByCaller?: boolean;
     handoffKey?: string;
@@ -335,13 +364,24 @@ export default async function plugin(bb: BbPluginApi) {
       args.threadId === null
         ? null
         : await bb.sdk.threads.get({ threadId: args.threadId });
-    const projectId = parent?.projectId ?? args.projectId;
+    const requesterProjectId = parent?.projectId ?? args.projectId;
+    const target =
+      args.project === undefined ? null : await resolveProject(args.project);
+    // Another project cannot reuse the requester's workspace: start in the
+    // target project's default one. The parent stays the parent; bb nests a
+    // child from another project under it.
+    const otherProject =
+      target !== null && target.id !== requesterProjectId ? target : null;
+    const projectId = otherProject?.id ?? requesterProjectId;
     if (projectId === null) {
       throw new Error(
         "A handoff needs a thread or project to run in. Run it from a BB thread.",
       );
     }
-    const environmentId = parent?.environmentId ?? args.environmentId ?? null;
+    const environmentId =
+      otherProject !== null
+        ? null
+        : (parent?.environmentId ?? args.environmentId ?? null);
     const requested = args.machine ?? specialist.hostId;
     const machine = requested === null ? null : await resolveMachine(requested);
     const shared =
@@ -398,6 +438,7 @@ export default async function plugin(bb: BbPluginApi) {
         parent?.id ?? null,
         args.requestedBy ?? null,
         crossMachine ? machine.name : null,
+        otherProject?.name ?? null,
       ),
       pluginMetadata: {
         specialist: specialist.name,
@@ -790,17 +831,25 @@ export default async function plugin(bb: BbPluginApi) {
         .describe(
           "Only when the user names one: the machine id or name to run this handoff on (see `bb machine list`). Omit to use the specialist's machine, or this thread's.",
         ),
+      project: z
+        .string()
+        .trim()
+        .min(1)
+        .optional()
+        .describe(
+          "Only for work in a different project than this thread's: the project id or name (case-insensitive) to run in. The specialist then runs in that project's base checkout instead of this workspace, and does not see this workspace's uncommitted changes. Omit to share this thread's workspace.",
+        ),
       thread: z
         .string()
         .trim()
         .min(1)
         .optional()
         .describe(
-          "The id of a thread you already handed off to this specialist. Sends the task there as a follow-up, so it keeps its context (devices, files, findings). Prefer this for follow-ups; omit it to start a new thread for unrelated work. Cannot be combined with model, provider, reasoningLevel or machine.",
+          "The id of a thread you already handed off to this specialist. Sends the task there as a follow-up, so it keeps its context (devices, files, findings). Prefer this for follow-ups; omit it to start a new thread for unrelated work. Cannot be combined with model, provider, reasoningLevel, machine or project.",
         ),
     }),
     async execute(
-      { specialist: name, task, model, provider, reasoningLevel, machine, thread },
+      { specialist: name, task, model, provider, reasoningLevel, machine, project, thread },
       { threadId, projectId },
     ) {
       const specialist = await findSpecialist(name);
@@ -818,12 +867,16 @@ export default async function plugin(bb: BbPluginApi) {
         ...(reasoningLevel === undefined ? {} : { reasoningLevel }),
       };
       if (thread !== undefined) {
-        if (Object.keys(override).length > 0 || machine !== undefined) {
+        if (
+          Object.keys(override).length > 0 ||
+          machine !== undefined ||
+          project !== undefined
+        ) {
           return {
             content: [
               {
                 type: "text",
-                text: "A follow-up runs on the thread's existing model and machine. Omit model, provider, reasoningLevel and machine, or omit `thread` to start a new handoff.",
+                text: "A follow-up runs on the thread's existing model, machine and project. Omit model, provider, reasoningLevel, machine and project, or omit `thread` to start a new handoff.",
               },
             ],
             isError: true,
@@ -859,6 +912,7 @@ export default async function plugin(bb: BbPluginApi) {
         projectId,
         override,
         ...(machine === undefined ? {} : { machine }),
+        ...(project === undefined ? {} : { project }),
       });
       return handoffReceipt(
         specialist,
@@ -906,6 +960,16 @@ export default async function plugin(bb: BbPluginApi) {
       throw new PluginCliError(cause instanceof Error ? cause.message : String(cause), {
         code: "machine_not_found",
         hint: "Run `bb machine list` to see machine names and ids.",
+      });
+    }
+  }
+  async function requireProject(raw: string): Promise<{ id: string; name: string }> {
+    try {
+      return await resolveProject(raw);
+    } catch (cause) {
+      throw new PluginCliError(cause instanceof Error ? cause.message : String(cause), {
+        code: "project_not_found",
+        hint: "Run `bb project list` to see project names and ids.",
       });
     }
   }
@@ -1094,6 +1158,11 @@ export default async function plugin(bb: BbPluginApi) {
               description:
                 "Machine id or name for this handoff only (see `bb machine list`); omit to use the specialist's, or this thread's",
             },
+            project: {
+              type: "string",
+              description:
+                "Project id or name to run in when it differs from this thread's; the specialist then runs in that project's base checkout instead of this workspace",
+            },
             json: jsonOption,
           },
           async run(input, ctx) {
@@ -1125,6 +1194,10 @@ export default async function plugin(bb: BbPluginApi) {
               input.options.machine === undefined
                 ? undefined
                 : (await requireMachine(input.options.machine)).id;
+            const project =
+              input.options.project === undefined
+                ? undefined
+                : (await requireProject(input.options.project)).id;
             const threadId = await handoff({
               specialist,
               task,
@@ -1132,6 +1205,7 @@ export default async function plugin(bb: BbPluginApi) {
               projectId: ctx.projectId ?? null,
               override,
               ...(machine === undefined ? {} : { machine }),
+              ...(project === undefined ? {} : { project }),
             });
             const execution = resolveExecution(specialist, override);
             return {
