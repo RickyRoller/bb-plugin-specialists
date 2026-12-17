@@ -127,3 +127,86 @@ test("a follow-up is refused for another specialist's or another caller's thread
     await s.host.harness.lifecycle.dispose();
   }
 });
+
+const rpcBase = {
+  task: "Set up a device",
+  projectId: "project-1",
+  environmentId: "env-1",
+  requestedBy: 'The sage "Dev"',
+};
+
+test("specialists_handoff with `thread` follows up a lane's handoff", async () => {
+  const s = await setup();
+  try {
+    const rpc = (input: Record<string, unknown>) =>
+      s.host.harness.behavior.callRpc("specialists_handoff", {
+        ...rpcBase,
+        specialist: "device-validator",
+        ...input,
+      }) as Promise<{ threadId: string }>;
+    const { threadId } = await rpc({ parentThreadId: "lane-1" });
+    const result = await rpc({
+      task: "Screenshot the profile",
+      parentThreadId: "lane-1",
+      thread: threadId,
+    });
+    assert.deepEqual(result, { threadId });
+    assert.equal(s.spawns(), 1);
+    const sent = s.host.harness.inspection.sdk.callsTo("threads.send")[0]![0] as any;
+    assert.equal(sent.threadId, threadId);
+    assert.equal(sent.senderThreadId, "lane-1");
+    assert.match(sent.input[0].text, /^Follow-up task from thread lane-1\./);
+    await assert.rejects(
+      rpc({ task: "Again", parentThreadId: "lane-2", thread: threadId }),
+      /another thread/,
+    );
+    await assert.rejects(
+      rpc({ task: "Again", thread: threadId }),
+      /another thread/,
+    );
+  } finally {
+    await s.host.harness.lifecycle.dispose();
+  }
+});
+
+test("specialists_handoff with `thread` and no parent names the requester", async () => {
+  const s = await setup();
+  try {
+    const rpc = (input: Record<string, unknown>) =>
+      s.host.harness.behavior.callRpc("specialists_handoff", {
+        ...rpcBase,
+        specialist: "device-validator",
+        ...input,
+      }) as Promise<{ threadId: string }>;
+    const { threadId } = await rpc({});
+    assert.deepEqual(await rpc({ task: "Next", thread: threadId }), { threadId });
+    const sent = s.host.harness.inspection.sdk.callsTo("threads.send")[0]![0] as any;
+    assert.equal(sent.senderThreadId, undefined);
+    assert.match(sent.input[0].text, /^Follow-up task from The sage "Dev"\./);
+    assert.doesNotMatch(sent.input[0].text, /thread null/);
+    // A parented handoff is not this unparented caller's.
+    const parented = await rpc({ parentThreadId: "lane-1" });
+    await assert.rejects(
+      rpc({ task: "Next", thread: parented.threadId }),
+      /another thread/,
+    );
+    await assert.rejects(
+      rpc({ specialist: "reviewer", task: "Next", thread: threadId }),
+      /not a @reviewer handoff/,
+    );
+    for (const extra of [
+      { override: { model: "other" } },
+      { machine: "host-1" },
+      { handoffKey: "key-1" },
+    ]) {
+      await assert.rejects(
+        rpc({ task: "Next", thread: threadId, ...extra }),
+        /existing model and machine/,
+      );
+    }
+    assert.equal(s.host.harness.inspection.sdk.callsTo("threads.send").length, 1);
+    assert.equal(s.spawns(), 2);
+  } finally {
+    await s.host.harness.lifecycle.dispose();
+  }
+});

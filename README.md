@@ -113,6 +113,11 @@ receives normal child reporting; the recovery key is stored in the child's
 Specialists metadata so the caller can recover an interrupted response.
 Existing callers may omit both fields.
 
+It also accepts an optional `thread`: the id of an earlier handoff to the same
+specialist. The task is sent there as a follow-up and the RPC returns that id.
+The thread's parent must match `parentThreadId` (no parent when it is omitted),
+and `thread` cannot be combined with `override`, `machine`, or `handoffKey`.
+
 
 For durable task handoffs, `specialists_handoff_capabilities` returns
 `keyedHandoffVersion: 1`. `specialists_handoff_keyed` takes the ordinary handoff

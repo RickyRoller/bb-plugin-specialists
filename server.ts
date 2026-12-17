@@ -95,6 +95,8 @@ const handoffInputSchema = z.object({
   override: modelOverrideSchema.optional(),
   // Optional: run this one handoff on this machine (id or name).
   machine: z.string().trim().min(1).optional(),
+  // Optional: send the task as a follow-up to this earlier handoff thread.
+  thread: z.string().trim().min(1).optional(),
 });
 const keyedHandoffResultSchema = z.object({
   status: z.enum(["started", "failed", "uncertain"]),
@@ -132,7 +134,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ keyedHandoffVersion: z.literal(1) }),
   },
   specialists_handoff_keyed: {
-    input: handoffInputSchema.extend({
+    input: handoffInputSchema.omit({ thread: true }).extend({
       handoffKey: z.string().min(1).max(200),
       parentThreadId: z.string(),
       // Explicit user-confirmed recovery after a fresh search finds no worker.
@@ -436,8 +438,9 @@ export default async function plugin(bb: BbPluginApi) {
     task: string;
     threadId: string;
     callerThreadId: string | null;
+    requestedBy?: string;
   }): Promise<void> {
-    const { specialist, task, threadId, callerThreadId } = args;
+    const { specialist, task, threadId, callerThreadId, requestedBy } = args;
     const [thread, batch] = await Promise.all([
       bb.sdk.threads.get({ threadId }),
       bb.sdk.threads.experimental_listPluginMetadata({
@@ -457,6 +460,17 @@ export default async function plugin(bb: BbPluginApi) {
         `Thread ${threadId} was handed off by another thread. Omit \`thread\` to start a new one.`,
       );
     }
+    if (thread.archivedAt !== null) {
+      throw new Error(
+        `Thread ${threadId} is archived. Omit \`thread\` to start a new one.`,
+      );
+    }
+    const from =
+      callerThreadId !== null
+        ? `Follow-up task from thread ${callerThreadId}.`
+        : requestedBy !== undefined
+          ? `Follow-up task from ${requestedBy}.`
+          : "Follow-up task.";
     await bb.sdk.threads.send({
       threadId,
       // Queue behind a running turn rather than steer it mid-task.
@@ -465,7 +479,7 @@ export default async function plugin(bb: BbPluginApi) {
         {
           type: "text",
           text: [
-            `Follow-up task from thread ${callerThreadId}. Keep what you set up and learned so far, and say if any of it changed.`,
+            `${from} Keep what you set up and learned so far, and say if any of it changed.`,
             "## Task",
             task.trim(),
             "End with one final message that states your result in full, because that message is what gets reported back.",
@@ -627,10 +641,30 @@ export default async function plugin(bb: BbPluginApi) {
       handoffKey,
       override,
       machine,
+      thread,
     }) => {
       const specialist = await findSpecialist(name);
       if (specialist === null) {
         throw new Error(await unknownSpecialistMessage(name));
+      }
+      if (thread !== undefined) {
+        if (
+          override !== undefined ||
+          machine !== undefined ||
+          handoffKey !== undefined
+        ) {
+          throw new Error(
+            "A follow-up runs on the thread's existing model and machine. Omit override, machine and handoffKey, or omit `thread` to start a new handoff.",
+          );
+        }
+        await followUp({
+          specialist,
+          task,
+          threadId: thread,
+          callerThreadId: parentThreadId ?? null,
+          requestedBy,
+        });
+        return { threadId: thread };
       }
       const threadId = await handoff({
         specialist,
