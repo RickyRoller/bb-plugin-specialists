@@ -25,9 +25,6 @@ import {
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 
-const REASONING_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
-type StoredReasoningLevel = (typeof REASONING_LEVELS)[number];
-
 function errorMessage(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
@@ -149,9 +146,11 @@ function SpecialistDialog({
     if (!canSave) return;
     setPending(true);
     try {
+      const rawReasoningLevel = model?.reasoningLevel?.trim();
       const reasoningLevel =
-        REASONING_LEVELS.find((level) => level === model?.reasoningLevel) ??
-        null;
+        rawReasoningLevel !== undefined && rawReasoningLevel !== ""
+          ? rawReasoningLevel
+          : null;
       await rpc.call("specialists_save", {
         specialist: {
           name: cleanName,
@@ -159,7 +158,7 @@ function SpecialistDialog({
           prompt: prompt.trim(),
           providerId: model?.providerId ?? null,
           model: model?.model ?? null,
-          reasoningLevel: reasoningLevel satisfies StoredReasoningLevel | null,
+          reasoningLevel,
           permissionMode,
           hostId,
         },

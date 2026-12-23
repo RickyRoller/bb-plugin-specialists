@@ -19,8 +19,13 @@ import {
 } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-const REASONING_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 const PERMISSION_MODES = ["full", "auto", "accept-edits"] as const;
+
+/**
+ * Reasoning level id advertised by the model (e.g. low, medium, high, xhigh,
+ * max, or provider-specific levels such as ultra or persistent).
+ */
+const reasoningLevelSchema = z.string().trim().min(1).max(64);
 
 /** Lowercase so `@reviewer` reads naturally and doubles as the stable id. */
 const nameSchema = z
@@ -38,7 +43,7 @@ const specialistSchema = z.object({
   // null means "whatever the project would use for a new thread".
   providerId: z.string().min(1).nullable(),
   model: z.string().min(1).nullable(),
-  reasoningLevel: z.enum(REASONING_LEVELS).nullable(),
+  reasoningLevel: reasoningLevelSchema.nullable(),
   // What the specialist's thread may do without asking. Rows saved before
   // this setting existed parse as full access.
   permissionMode: z.enum(PERMISSION_MODES).default("full"),
@@ -51,7 +56,7 @@ export type Specialist = z.infer<typeof specialistSchema>;
 const modelOverrideSchema = z.object({
   providerId: z.string().trim().min(1).optional(),
   model: z.string().trim().min(1).optional(),
-  reasoningLevel: z.enum(REASONING_LEVELS).optional(),
+  reasoningLevel: reasoningLevelSchema.optional(),
 });
 type ModelOverride = z.infer<typeof modelOverrideSchema>;
 
@@ -77,7 +82,7 @@ function resolveExecution(
 const modelSelectionSchema = z.object({
   providerId: z.string(),
   model: z.string(),
-  reasoningLevel: z.enum(REASONING_LEVELS),
+  reasoningLevel: reasoningLevelSchema,
 });
 
 const handoffInputSchema = z.object({
@@ -738,13 +743,15 @@ export default async function plugin(bb: BbPluginApi) {
       });
       const model = models.find((each) => each.isDefault) ?? models[0];
       if (model === undefined) return null;
-      const reasoningLevel = REASONING_LEVELS.find(
-        (level) => level === model.defaultReasoningEffort,
+      const parsedReasoning = reasoningLevelSchema.safeParse(
+        model.defaultReasoningEffort,
       );
       return {
         providerId: provider.id,
         model: model.model,
-        reasoningLevel: reasoningLevel ?? "medium",
+        reasoningLevel: parsedReasoning.success
+          ? parsedReasoning.data
+          : "medium",
       };
     },
   });
@@ -817,11 +824,10 @@ export default async function plugin(bb: BbPluginApi) {
         .describe(
           "Only when the user explicitly asks for it: a provider id for this handoff only (see `bb provider list`). Omit to keep the specialist's provider.",
         ),
-      reasoningLevel: z
-        .enum(REASONING_LEVELS)
+      reasoningLevel: reasoningLevelSchema
         .optional()
         .describe(
-          "Only when the user explicitly asks for it: a reasoning level for this handoff only. Omit to use the specialist's.",
+          "Only when the user explicitly asks for it: a reasoning level id the model lists (for example low, medium, high, xhigh, max, ultra, persistent) for this handoff only. Omit to use the specialist's.",
         ),
       machine: z
         .string()
@@ -1057,10 +1063,10 @@ export default async function plugin(bb: BbPluginApi) {
                 "Model id (see `bb provider models`); omit for the project default",
             },
             "reasoning-level": {
-              type: "enum",
-              values: REASONING_LEVELS,
+              type: "string",
               aliases: ["reasoning", "effort"],
-              description: "Reasoning level; omit for the model default",
+              description:
+                "Reasoning level id the model lists (e.g. low, medium, high, xhigh, max, ultra, persistent); omit for the model default",
             },
             "permission-mode": {
               type: "enum",
@@ -1146,11 +1152,10 @@ export default async function plugin(bb: BbPluginApi) {
                 "Model id for this handoff only; omit to use the specialist's (a new --provider without --model uses that provider's default)",
             },
             "reasoning-level": {
-              type: "enum",
-              values: REASONING_LEVELS,
+              type: "string",
               aliases: ["reasoning", "effort"],
               description:
-                "Reasoning level for this handoff only; omit to use the specialist's",
+                "Reasoning level id the model lists for this handoff only; omit to use the specialist's",
             },
             machine: {
               type: "string",
@@ -1184,7 +1189,20 @@ export default async function plugin(bb: BbPluginApi) {
               );
             }
             const { provider, model } = input.options;
-            const reasoningLevel = input.options["reasoning-level"];
+            const rawReasoningLevel = input.options["reasoning-level"];
+            let reasoningLevel: string | undefined;
+            if (rawReasoningLevel !== undefined) {
+              const parsedLevel =
+                reasoningLevelSchema.safeParse(rawReasoningLevel);
+              if (!parsedLevel.success) {
+                throw new PluginCliError(
+                  parsedLevel.error.issues[0]?.message ??
+                    "Invalid --reasoning-level",
+                  { code: "invalid_value" },
+                );
+              }
+              reasoningLevel = parsedLevel.data;
+            }
             const override = {
               ...(provider === undefined ? {} : { providerId: provider }),
               ...(model === undefined ? {} : { model }),
