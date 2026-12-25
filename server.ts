@@ -1114,6 +1114,215 @@ export default async function plugin(bb: BbPluginApi) {
             };
           },
         }),
+        update: cliCommand({
+          summary:
+            "Update an existing specialist in place (omitted fields stay as they are)",
+          positionals: [nameArg],
+          options: {
+            rename: {
+              type: "string",
+              aliases: ["name"],
+              description: "New specialist name (a leading @ is ignored)",
+            },
+            description: {
+              type: "string",
+              description:
+                "One line on what the specialist is for (max 300 chars; pass \"\" to clear)",
+            },
+            prompt: {
+              type: "string",
+              description:
+                "The specialist's standing instructions (may span lines)",
+            },
+            provider: {
+              type: "string",
+              description:
+                "Provider id (see `bb provider list`); switching provider without --model clears the saved model",
+            },
+            model: {
+              type: "string",
+              description: "Model id (see `bb provider models`)",
+            },
+            "reasoning-level": {
+              type: "string",
+              aliases: ["reasoning", "effort"],
+              description:
+                "Reasoning level id the model lists (e.g. low, medium, high, xhigh, max, ultra, persistent)",
+            },
+            "permission-mode": {
+              type: "enum",
+              values: PERMISSION_MODES,
+              aliases: ["permissions"],
+              description: "What the specialist's thread may do without asking",
+            },
+            machine: {
+              type: "string",
+              aliases: ["host"],
+              description:
+                "Machine id or name to run on (see `bb machine list`)",
+            },
+            "clear-provider": {
+              type: "boolean",
+              description:
+                "Clear the saved provider (and model, unless --model is passed) to use the project default",
+            },
+            "clear-model": {
+              type: "boolean",
+              description:
+                "Clear the saved model to use the provider or project default",
+            },
+            "clear-reasoning-level": {
+              type: "boolean",
+              aliases: ["clear-reasoning", "clear-effort"],
+              description:
+                "Clear the saved reasoning level to use the model default",
+            },
+            "clear-machine": {
+              type: "boolean",
+              aliases: ["clear-host"],
+              description:
+                "Clear the pinned machine so the specialist follows the requester's machine",
+            },
+            json: jsonOption,
+          },
+          async run(input) {
+            const existing = await requireSpecialist(input.positionals.name);
+            const {
+              rename,
+              description,
+              prompt,
+              provider,
+              model,
+              machine: rawMachine,
+            } = input.options;
+            const rawReasoningLevel = input.options["reasoning-level"];
+            const permissionMode = input.options["permission-mode"];
+            const clearProvider = input.options["clear-provider"] === true;
+            const clearModel = input.options["clear-model"] === true;
+            const clearReasoningLevel =
+              input.options["clear-reasoning-level"] === true;
+            const clearMachine = input.options["clear-machine"] === true;
+
+            if (provider !== undefined && clearProvider) {
+              throw new PluginCliError(
+                "Cannot combine --provider with --clear-provider.",
+                { code: "invalid_value" },
+              );
+            }
+            if (model !== undefined && clearModel) {
+              throw new PluginCliError(
+                "Cannot combine --model with --clear-model.",
+                { code: "invalid_value" },
+              );
+            }
+            if (rawReasoningLevel !== undefined && clearReasoningLevel) {
+              throw new PluginCliError(
+                "Cannot combine --reasoning-level with --clear-reasoning-level.",
+                { code: "invalid_value" },
+              );
+            }
+            if (rawMachine !== undefined && clearMachine) {
+              throw new PluginCliError(
+                "Cannot combine --machine with --clear-machine.",
+                { code: "invalid_value" },
+              );
+            }
+
+            const hasChange =
+              rename !== undefined ||
+              description !== undefined ||
+              prompt !== undefined ||
+              provider !== undefined ||
+              model !== undefined ||
+              rawReasoningLevel !== undefined ||
+              permissionMode !== undefined ||
+              rawMachine !== undefined ||
+              clearProvider ||
+              clearModel ||
+              clearReasoningLevel ||
+              clearMachine;
+            if (!hasChange) {
+              throw new PluginCliError("No changes specified.", {
+                code: "invalid_value",
+                hint: "Pass at least one option to update (e.g. --prompt, --description, --model, --rename).",
+              });
+            }
+
+            const resolvedMachine =
+              rawMachine === undefined
+                ? null
+                : await requireMachine(rawMachine);
+            const nextProviderId = clearProvider
+              ? null
+              : provider === undefined
+                ? existing.providerId
+                : provider;
+            const providerChanged = nextProviderId !== existing.providerId;
+            const nextModel = clearModel
+              ? null
+              : model !== undefined
+                ? model
+                : providerChanged
+                  ? null
+                  : existing.model;
+            const nextReasoningLevel = clearReasoningLevel
+              ? null
+              : rawReasoningLevel === undefined
+                ? existing.reasoningLevel
+                : rawReasoningLevel;
+            const nextHostId = clearMachine
+              ? null
+              : resolvedMachine !== null
+                ? resolvedMachine.id
+                : existing.hostId;
+
+            const parsed = specialistSchema.safeParse({
+              name: rename === undefined ? existing.name : normalizeName(rename),
+              description:
+                description === undefined ? existing.description : description,
+              prompt: prompt === undefined ? existing.prompt : prompt,
+              providerId: nextProviderId,
+              model: nextModel,
+              reasoningLevel: nextReasoningLevel,
+              permissionMode:
+                permissionMode === undefined
+                  ? existing.permissionMode
+                  : permissionMode,
+              hostId: nextHostId,
+            });
+            if (!parsed.success) {
+              throw new PluginCliError(
+                parsed.error.issues[0]?.message ?? "Invalid specialist",
+                { code: "invalid_value" },
+              );
+            }
+
+            let saved: Specialist;
+            try {
+              saved = await saveSpecialist(parsed.data, existing.name);
+            } catch (cause) {
+              throw new PluginCliError(
+                cause instanceof Error ? cause.message : String(cause),
+                { code: "already_exists" },
+              );
+            }
+
+            const machineSuffix =
+              saved.hostId === null
+                ? ""
+                : `, on ${resolvedMachine?.name ?? (await machineLabel(saved.hostId))}`;
+            const label =
+              saved.name === existing.name
+                ? `@${saved.name}`
+                : `@${existing.name} -> @${saved.name}`;
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(saved)
+                : `Updated ${label} [${describeModel(saved)}${machineSuffix}]`,
+            };
+          },
+        }),
         remove: cliCommand({
           summary: "Remove a specialist",
           positionals: [nameArg],

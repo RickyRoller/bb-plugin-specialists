@@ -28,6 +28,11 @@ bb specialists add reviewer \
   --prompt "$(cat reviewer-prompt.md)"
 ```
 
+Update an existing specialist in place with `bb specialists update <name>`
+(omitted fields stay as they are; use `--rename` to rename or `--clear-provider`,
+`--clear-model`, `--clear-reasoning-level`, `--clear-machine` to reset optional
+fields to defaults).
+
 Each specialist also has a permission mode: `full` (the default), `auto`, or
 `accept-edits`. It sets what the specialist's thread may do without asking. Set
 it in the dialog's **Permissions** picker or with `--permission-mode`.
