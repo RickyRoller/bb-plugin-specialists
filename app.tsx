@@ -51,6 +51,7 @@ function useSpecialists() {
 }
 
 type Machine = { id: string; name: string };
+type Project = { id: string; name: string };
 
 /** Enrolled machines, for the picker and the row labels. */
 function useMachines(): Machine[] {
@@ -63,6 +64,19 @@ function useMachines(): Machine[] {
     );
   }, [rpc]);
   return machines;
+}
+
+/** BB projects, for the scope picker and section headings. */
+function useProjects(): Project[] {
+  const rpc = useRpc<typeof rpcContract>();
+  const [projects, setProjects] = useState<Project[]>([]);
+  useEffect(() => {
+    rpc.call("projects_list").then(
+      (result) => setProjects(result.projects),
+      () => {},
+    );
+  }, [rpc]);
+  return projects;
 }
 
 function pickerValue(
@@ -118,7 +132,11 @@ function SpecialistDialog({
   const [hostId, setHostId] = useState<string | null>(
     editing?.hostId ?? null,
   );
+  const [projectId, setProjectId] = useState<string | null>(
+    editing?.projectId ?? null,
+  );
   const machines = useMachines();
+  const projects = useProjects();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -139,7 +157,7 @@ function SpecialistDialog({
     };
   }, [rpc, needsDefault]);
 
-  const cleanName = name.trim().replace(/^@/u, "").toLowerCase();
+  const cleanName = name.trim().replace(/^[@!]/u, "").toLowerCase();
   const canSave = cleanName !== "" && prompt.trim() !== "" && !pending;
   const save = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -161,8 +179,12 @@ function SpecialistDialog({
           reasoningLevel,
           permissionMode,
           hostId,
+          projectId,
         },
-        replaces: editing?.name ?? null,
+        replaces:
+          editing === null
+            ? null
+            : { name: editing.name, projectId: editing.projectId },
       });
       onClose();
     } catch (cause) {
@@ -247,6 +269,32 @@ function SpecialistDialog({
               What the specialist's thread may do without asking.
             </span>
           </div>
+          <Field
+            label="Project"
+            hint="Global specialists are available everywhere. Project-scoped specialists only appear in that project."
+          >
+            <select
+              value={projectId ?? ""}
+              onChange={(event) =>
+                setProjectId(
+                  event.target.value === "" ? null : event.target.value,
+                )
+              }
+              className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <option value="">Global (all projects)</option>
+              {projects.map((project) => (
+                <option key={project.id} value={project.id}>
+                  {project.name}
+                </option>
+              ))}
+              {projectId !== null &&
+              projects.length > 0 &&
+              !projects.some((project) => project.id === projectId) ? (
+                <option value={projectId}>{projectId} (missing)</option>
+              ) : null}
+            </select>
+          </Field>
           <Field
             label="Machine"
             hint="Where the specialist's thread runs. On another machine than the requester's, it gets a fresh workspace there."
@@ -347,10 +395,48 @@ function SpecialistRow({
 function SpecialistsPage() {
   const { rpc, specialists, error, setError } = useSpecialists();
   const machines = useMachines();
+  const projects = useProjects();
   // undefined: dialog closed. null: creating. Otherwise: editing that one.
   const [dialog, setDialog] = useState<Specialist | null | undefined>(
     undefined,
   );
+  const projectName = (id: string) =>
+    projects.find((each) => each.id === id)?.name ?? id;
+
+  const groups: Array<{
+    key: string;
+    label: string | null;
+    items: Specialist[];
+  }> = [];
+  if (specialists !== null && specialists.length > 0) {
+    const globalItems = specialists.filter((each) => each.projectId === null);
+    const byProject = new Map<string, Specialist[]>();
+    for (const specialist of specialists) {
+      if (specialist.projectId === null) continue;
+      const bucket = byProject.get(specialist.projectId) ?? [];
+      bucket.push(specialist);
+      byProject.set(specialist.projectId, bucket);
+    }
+    const hasScoped = byProject.size > 0;
+    if (globalItems.length > 0) {
+      groups.push({
+        key: "global",
+        label: hasScoped ? "Global" : null,
+        items: globalItems,
+      });
+    }
+    const sortedProjects = [...byProject.entries()].sort(([a], [b]) =>
+      projectName(a).localeCompare(projectName(b)),
+    );
+    for (const [projectId, items] of sortedProjects) {
+      groups.push({
+        key: projectId,
+        label: projectName(projectId),
+        items,
+      });
+    }
+  }
+
   return (
     <div className="h-full min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto box-border w-full max-w-3xl px-4 pb-4 pt-3 md:px-5 md:pt-4">
@@ -371,7 +457,7 @@ function SpecialistsPage() {
             {error}
           </p>
         )}
-        <div className="mt-4">
+        <div className="mt-4 space-y-5">
           {specialists === null ? (
             <div
               role="status"
@@ -387,32 +473,47 @@ function SpecialistsPage() {
               No specialists yet. Create one to @mention it.
             </div>
           ) : (
-            <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card px-4">
-              {specialists.map((specialist) => (
-                <SpecialistRow
-                  key={specialist.name}
-                  specialist={specialist}
-                  machineName={
-                    specialist.hostId === null
-                      ? null
-                      : (machines.find((each) => each.id === specialist.hostId)
-                          ?.name ?? specialist.hostId)
-                  }
-                  onEdit={() => setDialog(specialist)}
-                  onRemove={() => {
-                    rpc
-                      .call("specialists_remove", { name: specialist.name })
-                      .catch((cause: unknown) => setError(errorMessage(cause)));
-                  }}
-                />
-              ))}
-            </ul>
+            groups.map((group) => (
+              <section key={group.key} className="space-y-1.5">
+                {group.label === null ? null : (
+                  <h2 className="px-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                    {group.label}
+                  </h2>
+                )}
+                <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card px-4">
+                  {group.items.map((specialist) => (
+                    <SpecialistRow
+                      key={`${specialist.projectId ?? "global"}:${specialist.name}`}
+                      specialist={specialist}
+                      machineName={
+                        specialist.hostId === null
+                          ? null
+                          : (machines.find(
+                              (each) => each.id === specialist.hostId,
+                            )?.name ?? specialist.hostId)
+                      }
+                      onEdit={() => setDialog(specialist)}
+                      onRemove={() => {
+                        rpc
+                          .call("specialists_remove", {
+                            name: specialist.name,
+                            projectId: specialist.projectId,
+                          })
+                          .catch((cause: unknown) =>
+                            setError(errorMessage(cause)),
+                          );
+                      }}
+                    />
+                  ))}
+                </ul>
+              </section>
+            ))
           )}
         </div>
       </div>
       {dialog === undefined ? null : (
         <SpecialistDialog
-          key={dialog?.name ?? ""}
+          key={`${dialog?.projectId ?? "global"}:${dialog?.name ?? ""}`}
           editing={dialog}
           onClose={() => setDialog(undefined)}
         />

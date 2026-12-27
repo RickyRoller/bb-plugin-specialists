@@ -79,6 +79,7 @@ test("`bb specialists update` updates fields in place while preserving omitted f
       reasoningLevel: "high",
       permissionMode: "auto",
       hostId: "host-studio",
+      projectId: null,
     });
 
     const all = await list();
@@ -187,6 +188,7 @@ test("`bb specialists update` handles provider switches and --clear-* flags", as
       reasoningLevel: "medium",
       permissionMode: "full",
       hostId: "host-local",
+      projectId: null,
     });
 
     // Clear all optional fields back to defaults.
@@ -208,6 +210,7 @@ test("`bb specialists update` handles provider switches and --clear-* flags", as
       reasoningLevel: null,
       permissionMode: "full",
       hostId: null,
+      projectId: null,
     });
     assert.equal((await list())[0]!.providerId, null);
   } finally {
@@ -262,6 +265,7 @@ test("`bb specialists update` rejects missing specialist, no-op updates, conflic
       reasoningLevel: "high",
       permissionMode: "full",
       hostId: null,
+      projectId: null,
     });
   } finally {
     await host.harness.lifecycle.dispose();

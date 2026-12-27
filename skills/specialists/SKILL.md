@@ -50,20 +50,24 @@ A mention is a request to delegate. Do not do the mentioned work yourself.
 ## Commands
 
 ```
-bb specialists list [--json]
-bb specialists show <name> [--json]
-bb specialists add <name> --prompt <text> [--description <text>] [--provider <id>] [--model <id>] [--reasoning-level <level>] [--permission-mode full|auto|accept-edits] [--machine <id-or-name>]
-bb specialists update <name> [--rename <new-name>] [--prompt <text>] [--description <text>] [--provider <id>|--clear-provider] [--model <id>|--clear-model] [--reasoning-level <level>|--clear-reasoning-level] [--permission-mode full|auto|accept-edits] [--machine <id-or-name>|--clear-machine] [--json]
-bb specialists remove <name>
-bb specialists handoff <name> --task <brief> [--provider <id>] [--model <id>] [--reasoning-level <level>] [--machine <id-or-name>]
+bb specialists list [--project <id-or-name>|--global|--all] [--json]
+bb specialists show <name> [--project <id-or-name>|--global] [--json]
+bb specialists add <name> --prompt <text> [--description <text>] [--provider <id>] [--model <id>] [--reasoning-level <level>] [--permission-mode full|auto|accept-edits] [--machine <id-or-name>] [--project <id-or-name>]
+bb specialists update <name> [--scope <id-or-name>] [--rename <new-name>] [--prompt <text>] [--description <text>] [--provider <id>|--clear-provider] [--model <id>|--clear-model] [--reasoning-level <level>|--clear-reasoning-level] [--permission-mode full|auto|accept-edits] [--machine <id-or-name>|--clear-machine] [--project <id-or-name>|--clear-project] [--json]
+bb specialists remove <name> [--project <id-or-name>|--global]
+bb specialists handoff <name> --task <brief> [--provider <id>] [--model <id>] [--reasoning-level <level>] [--machine <id-or-name>] [--project <id-or-name>]
 ```
 
 - Names are lowercase letters, digits, and dashes, up to 32 characters. A
   leading `@` or `!` is ignored.
+- Specialists can be global (default) or scoped to a single BB project with
+  `--project <id-or-name>`. Names must be unique between global and any
+  individual project, but two different projects may use the same specialist
+  name.
 - Use `update` to edit an existing specialist in place (including renaming with
-  `--rename`): omitted fields stay as they are, and `--clear-*` resets an
-  optional field back to default. Do not remove and recreate a specialist to
-  change it.
+  `--rename` or changing scope with `--project` / `--clear-project`): omitted
+  fields stay as they are, and `--clear-*` resets an optional field back to
+  default. Do not remove and recreate a specialist to change it.
 - `add` creates a specialist or replaces an existing one with the same name
   (resetting omitted optional fields).
 - `--prompt` and `--task` may span lines. Pass multi-line text through a quoted

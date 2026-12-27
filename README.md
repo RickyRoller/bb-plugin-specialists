@@ -30,12 +30,26 @@ bb specialists add reviewer \
 
 Update an existing specialist in place with `bb specialists update <name>`
 (omitted fields stay as they are; use `--rename` to rename or `--clear-provider`,
-`--clear-model`, `--clear-reasoning-level`, `--clear-machine` to reset optional
-fields to defaults).
+`--clear-model`, `--clear-reasoning-level`, `--clear-machine`, `--clear-project`
+to reset optional fields to defaults).
 
 Each specialist also has a permission mode: `full` (the default), `auto`, or
 `accept-edits`. It sets what the specialist's thread may do without asking. Set
 it in the dialog's **Permissions** picker or with `--permission-mode`.
+
+## Project-scoped specialists
+
+A specialist is global by default (available in every project), or can be scoped
+to a single BB project via the **Project** field in the dialog or
+`--project <id-or-name>` on `bb specialists add` / `update`.
+
+- Project-scoped specialists only appear in `@` / `!` mention menus, Sages
+  prompts, and handoffs for that project.
+- Names must be unique between global and any individual project, as well as
+  within a project, but two different projects may share the same specialist
+  name.
+- Use `bb specialists list --all` (or `--global` / `--project <id-or-name>`) to
+  inspect specialists across scopes.
 
 ## Pinning a specialist to a machine
 

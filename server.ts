@@ -49,6 +49,8 @@ const specialistSchema = z.object({
   permissionMode: z.enum(PERMISSION_MODES).default("full"),
   // The machine (host id) it runs on. null follows the requester's machine.
   hostId: z.string().min(1).nullable().default(null),
+  // The project this specialist is scoped to. null means global (all projects).
+  projectId: z.string().min(1).nullable().default(null),
 });
 export type Specialist = z.infer<typeof specialistSchema>;
 
@@ -110,21 +112,31 @@ const keyedHandoffResultSchema = z.object({
 });
 type KeyedHandoffResult = z.infer<typeof keyedHandoffResultSchema>;
 
+const specialistRefSchema = z.object({
+  name: z.string(),
+  projectId: z.string().nullable(),
+});
+type SpecialistRef = z.infer<typeof specialistRefSchema>;
+
 export const rpcContract = defineRpcContract({
   specialists_list: {
     input: z.null(),
     output: z.object({ specialists: z.array(specialistSchema) }),
   },
   specialists_save: {
-    // `replaces` is the previous name when an edit renames the specialist.
+    // `replaces` identifies the existing specialist being edited (name + scope),
+    // or a plain name string for backwards compatibility.
     input: z.object({
       specialist: specialistSchema,
-      replaces: z.string().nullable(),
+      replaces: z.union([z.string(), specialistRefSchema]).nullable(),
     }),
     output: specialistSchema,
   },
   specialists_remove: {
-    input: z.object({ name: z.string() }),
+    input: z.object({
+      name: z.string(),
+      projectId: z.string().nullable().optional(),
+    }),
     output: z.object({ removed: z.boolean() }),
   },
   // For other plugins: hands work to a specialist in a thread with no
@@ -154,6 +166,13 @@ export const rpcContract = defineRpcContract({
       machines: z.array(z.object({ id: z.string(), name: z.string() })),
     }),
   },
+  // Feeds the project picker and scope labels on the Specialists page.
+  projects_list: {
+    input: z.null(),
+    output: z.object({
+      projects: z.array(z.object({ id: z.string(), name: z.string() })),
+    }),
+  },
   // Seeds the model picker for a new specialist.
   default_model: {
     input: z.null(),
@@ -167,6 +186,46 @@ const MAX_TASK_CHARS = 100_000;
 
 function normalizeName(raw: string): string {
   return raw.trim().replace(/^[@!]/u, "").toLowerCase();
+}
+
+/**
+ * Names must be unique between global and any individual project, as well as
+ * within a project. Two different projects may reuse the same name.
+ */
+function scopesConflict(a: string | null, b: string | null): boolean {
+  return a === null || b === null || a === b;
+}
+
+function isVisibleInProject(
+  specialist: Pick<Specialist, "projectId">,
+  projectId: string | null,
+): boolean {
+  return (
+    specialist.projectId === null ||
+    (projectId !== null && specialist.projectId === projectId)
+  );
+}
+
+function mentionItemId(
+  specialist: Pick<Specialist, "name" | "projectId">,
+): string {
+  return specialist.projectId === null
+    ? specialist.name
+    : `${specialist.projectId}/${specialist.name}`;
+}
+
+function parseMentionItemId(itemId: string): {
+  name: string;
+  projectId: string | null;
+} {
+  const slash = itemId.indexOf("/");
+  if (slash === -1) {
+    return { name: normalizeName(itemId), projectId: null };
+  }
+  return {
+    projectId: itemId.slice(0, slash),
+    name: normalizeName(itemId.slice(slash + 1)),
+  };
 }
 
 /** From a thread, "<specialist> - <thread title>"; else the task's first line. */
@@ -267,13 +326,39 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.storage.kv.set("specialists", specialists);
     bb.realtime.publish(SPECIALISTS_CHANGED, { count: specialists.length });
   }
-  async function findSpecialist(rawName: string): Promise<Specialist | null> {
+  async function findSpecialist(
+    rawName: string,
+    projectId: string | null = null,
+  ): Promise<Specialist | null> {
     const name = normalizeName(rawName);
     const specialists = await readSpecialists();
-    return specialists.find((candidate) => candidate.name === name) ?? null;
+    return (
+      specialists.find(
+        (candidate) =>
+          candidate.name === name && isVisibleInProject(candidate, projectId),
+      ) ?? null
+    );
   }
-  async function unknownSpecialistMessage(rawName: string): Promise<string> {
-    const names = (await readSpecialists()).map((each) => each.name);
+  async function findSpecialistExact(
+    rawName: string,
+    projectId: string | null,
+  ): Promise<Specialist | null> {
+    const name = normalizeName(rawName);
+    const specialists = await readSpecialists();
+    return (
+      specialists.find(
+        (candidate) =>
+          candidate.name === name && candidate.projectId === projectId,
+      ) ?? null
+    );
+  }
+  async function unknownSpecialistMessage(
+    rawName: string,
+    projectId: string | null = null,
+  ): Promise<string> {
+    const names = (await readSpecialists())
+      .filter((each) => isVisibleInProject(each, projectId))
+      .map((each) => each.name);
     return names.length === 0
       ? `No specialist named "${rawName}". None are set up yet: add one on the Specialists page.`
       : `No specialist named "${rawName}". Available: ${names.join(", ")}.`;
@@ -281,26 +366,67 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function saveSpecialist(
     specialist: Specialist,
-    replaces: string | null,
+    replaces: string | SpecialistRef | null,
   ): Promise<Specialist> {
     const specialists = await readSpecialists();
-    const previousName = replaces === null ? null : normalizeName(replaces);
-    const clash = specialists.some(
-      (each) => each.name === specialist.name && each.name !== previousName,
-    );
-    if (clash) {
-      throw new Error(`A specialist named "${specialist.name}" already exists`);
+    let index = -1;
+    if (replaces !== null) {
+      if (typeof replaces === "string") {
+        const previousName = normalizeName(replaces);
+        index = specialists.findIndex(
+          (each) =>
+            each.name === previousName &&
+            each.projectId === specialist.projectId,
+        );
+        if (index === -1) {
+          index = specialists.findIndex((each) => each.name === previousName);
+        }
+      } else {
+        const previousName = normalizeName(replaces.name);
+        index = specialists.findIndex(
+          (each) =>
+            each.name === previousName &&
+            each.projectId === replaces.projectId,
+        );
+      }
     }
-    const index = specialists.findIndex((each) => each.name === previousName);
+    const clash = specialists.find(
+      (each, i) =>
+        i !== index &&
+        each.name === specialist.name &&
+        scopesConflict(each.projectId, specialist.projectId),
+    );
+    if (clash !== undefined) {
+      if (clash.projectId === null) {
+        throw new Error(
+          `A global specialist named "${specialist.name}" already exists`,
+        );
+      }
+      if (specialist.projectId === null) {
+        throw new Error(
+          `A project-scoped specialist named "${specialist.name}" already exists`,
+        );
+      }
+      throw new Error(
+        `A specialist named "${specialist.name}" already exists in this project`,
+      );
+    }
     if (index === -1) specialists.push(specialist);
     else specialists[index] = specialist;
     await writeSpecialists(specialists);
     return specialist;
   }
-  async function removeSpecialist(rawName: string): Promise<boolean> {
+  async function removeSpecialist(
+    rawName: string,
+    projectId?: string | null,
+  ): Promise<boolean> {
     const name = normalizeName(rawName);
     const specialists = await readSpecialists();
-    const remaining = specialists.filter((each) => each.name !== name);
+    const remaining = specialists.filter((each) => {
+      if (each.name !== name) return true;
+      if (projectId === undefined) return false;
+      return each.projectId !== projectId;
+    });
     if (remaining.length === specialists.length) return false;
     await writeSpecialists(remaining);
     return true;
@@ -447,6 +573,9 @@ export default async function plugin(bb: BbPluginApi) {
       ),
       pluginMetadata: {
         specialist: specialist.name,
+        ...(specialist.projectId === null
+          ? {}
+          : { specialistProjectId: specialist.projectId }),
         ...(machine === null ? {} : { hostId: machine.id }),
         ...(args.handoffKey === undefined
           ? {}
@@ -618,9 +747,11 @@ export default async function plugin(bb: BbPluginApi) {
       save("reserved", null, null);
       let spawnAttempted = false;
       try {
-        const specialist = await findSpecialist(input.specialist);
+        const specialist = await findSpecialist(input.specialist, projectId);
         if (!specialist)
-          throw new Error(await unknownSpecialistMessage(input.specialist));
+          throw new Error(
+            await unknownSpecialistMessage(input.specialist, projectId),
+          );
         const threadId = await handoff({
           specialist,
           task: input.task,
@@ -674,8 +805,8 @@ export default async function plugin(bb: BbPluginApi) {
     specialists_list: async () => ({ specialists: await readSpecialists() }),
     specialists_save: ({ specialist, replaces }) =>
       saveSpecialist(specialist, replaces),
-    specialists_remove: async ({ name }) => ({
-      removed: await removeSpecialist(name),
+    specialists_remove: async ({ name, projectId }) => ({
+      removed: await removeSpecialist(name, projectId),
     }),
     specialists_handoff: async ({
       specialist: name,
@@ -689,9 +820,9 @@ export default async function plugin(bb: BbPluginApi) {
       machine,
       thread,
     }) => {
-      const specialist = await findSpecialist(name);
+      const specialist = await findSpecialist(name, projectId);
       if (specialist === null) {
-        throw new Error(await unknownSpecialistMessage(name));
+        throw new Error(await unknownSpecialistMessage(name, projectId));
       }
       if (thread !== undefined) {
         if (
@@ -732,6 +863,14 @@ export default async function plugin(bb: BbPluginApi) {
         name: host.name,
       })),
     }),
+    projects_list: async () => ({
+      projects: (await bb.sdk.projects.list({ includePersonal: true })).map(
+        (project) => ({
+          id: project.id,
+          name: project.name,
+        }),
+      ),
+    }),
     default_model: async () => {
       const providers = await bb.sdk.providers.list();
       const provider =
@@ -760,17 +899,18 @@ export default async function plugin(bb: BbPluginApi) {
     id: "specialist",
     label: "Specialists",
     triggers: ["@", "!"],
-    async search({ query }) {
+    async search({ query, projectId }) {
       const needle = query.trim().toLowerCase();
       const specialists = await readSpecialists();
       return specialists
         .filter(
           (each) =>
-            each.name.includes(needle) ||
-            each.description.toLowerCase().includes(needle),
+            isVisibleInProject(each, projectId) &&
+            (each.name.includes(needle) ||
+              each.description.toLowerCase().includes(needle)),
         )
         .map((each) => ({
-          id: each.name,
+          id: mentionItemId(each),
           title: each.name,
           ...(each.description === "" ? {} : { subtitle: each.description }),
           icon: "Bot",
@@ -778,9 +918,10 @@ export default async function plugin(bb: BbPluginApi) {
     },
     // Runs at send time; a throw blocks the send with this message.
     async resolve(itemId) {
-      const specialist = await findSpecialist(itemId);
+      const { name, projectId } = parseMentionItemId(itemId);
+      const specialist = await findSpecialistExact(name, projectId);
       if (specialist === null) {
-        throw new Error(await unknownSpecialistMessage(itemId));
+        throw new Error(await unknownSpecialistMessage(name, projectId));
       }
       return { context: mentionContext(specialist) };
     },
@@ -859,15 +1000,6 @@ export default async function plugin(bb: BbPluginApi) {
       { specialist: name, task, model, provider, reasoningLevel, machine, project, thread },
       { threadId, projectId },
     ) {
-      const specialist = await findSpecialist(name);
-      if (specialist === null) {
-        return {
-          content: [
-            { type: "text", text: await unknownSpecialistMessage(name) },
-          ],
-          isError: true,
-        };
-      }
       const override = {
         ...(provider === undefined ? {} : { providerId: provider }),
         ...(model === undefined ? {} : { model }),
@@ -884,6 +1016,26 @@ export default async function plugin(bb: BbPluginApi) {
               {
                 type: "text",
                 text: "A follow-up runs on the thread's existing model, machine and project. Omit model, provider, reasoningLevel, machine and project, or omit `thread` to start a new handoff.",
+              },
+            ],
+            isError: true,
+          };
+        }
+        let specialist = await findSpecialist(name, projectId);
+        if (specialist === null) {
+          const targetThread = await bb.sdk.threads
+            .get({ threadId: thread })
+            .catch(() => null);
+          if (targetThread !== null) {
+            specialist = await findSpecialist(name, targetThread.projectId);
+          }
+        }
+        if (specialist === null) {
+          return {
+            content: [
+              {
+                type: "text",
+                text: await unknownSpecialistMessage(name, projectId),
               },
             ],
             isError: true,
@@ -911,6 +1063,22 @@ export default async function plugin(bb: BbPluginApi) {
           `Sent the follow-up to @${specialist.name} in thread ${thread} (reference it to the user as @thread:${thread}).`,
           `You are notified when it finishes. Then read its result with \`bb thread output ${thread}\` and relay it to the user. Do not do the handed-off work yourself in the meantime.`,
         ].join("\n");
+      }
+      const targetProjectId =
+        project === undefined
+          ? projectId
+          : (await resolveProject(project)).id;
+      const specialist = await findSpecialist(name, targetProjectId);
+      if (specialist === null) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: await unknownSpecialistMessage(name, targetProjectId),
+            },
+          ],
+          isError: true,
+        };
       }
       const childId = await handoff({
         specialist,
@@ -941,15 +1109,87 @@ export default async function plugin(bb: BbPluginApi) {
         : ` (${specialist.reasoningLevel})`;
     return `${provider}${specialist.model}${reasoning}`;
   }
-  async function requireSpecialist(rawName: string): Promise<Specialist> {
-    const specialist = await findSpecialist(rawName);
-    if (specialist === null) {
-      throw new PluginCliError(await unknownSpecialistMessage(rawName), {
-        code: "specialist_not_found",
-        hint: "Run `bb specialists list` to see the names.",
+  async function projectLabel(projectId: string | null): Promise<string> {
+    if (projectId === null) return "global";
+    const projects = await bb.sdk.projects.list({ includePersonal: true });
+    return (
+      projects.find((project) => project.id === projectId)?.name ??
+      `${projectId} (missing)`
+    );
+  }
+  async function requireSpecialist(
+    rawName: string,
+    opts?: {
+      project?: string;
+      global?: boolean;
+      ctxProjectId?: string;
+      /** When true (handoff), only match global + target project. */
+      strictScope?: boolean;
+    },
+  ): Promise<Specialist> {
+    if (opts?.project !== undefined && opts?.global === true) {
+      throw new PluginCliError("Cannot combine --project with --global.", {
+        code: "invalid_value",
       });
     }
-    return specialist;
+    const name = normalizeName(rawName);
+    if (opts?.global === true) {
+      const specialist = await findSpecialistExact(name, null);
+      if (specialist === null) {
+        throw new PluginCliError(`No global specialist named "${rawName}".`, {
+          code: "specialist_not_found",
+          hint: "Run `bb specialists list --all` to see all specialists.",
+        });
+      }
+      return specialist;
+    }
+    if (opts?.project !== undefined) {
+      const target = await requireProject(opts.project);
+      const specialist = opts.strictScope
+        ? await findSpecialist(name, target.id)
+        : await findSpecialistExact(name, target.id);
+      if (specialist === null) {
+        throw new PluginCliError(
+          opts.strictScope
+            ? await unknownSpecialistMessage(rawName, target.id)
+            : `No specialist named "${rawName}" in project "${target.name}".`,
+          {
+            code: "specialist_not_found",
+            hint: "Run `bb specialists list --all` to see all specialists.",
+          },
+        );
+      }
+      return specialist;
+    }
+    const ctxProjectId = opts?.ctxProjectId ?? null;
+    const inScope = await findSpecialist(name, ctxProjectId);
+    if (inScope !== null) return inScope;
+    if (opts?.strictScope) {
+      throw new PluginCliError(
+        await unknownSpecialistMessage(rawName, ctxProjectId),
+        {
+          code: "specialist_not_found",
+          hint: "Run `bb specialists list` to see the names.",
+        },
+      );
+    }
+    const allMatches = (await readSpecialists()).filter(
+      (each) => each.name === name,
+    );
+    if (allMatches.length === 1) return allMatches[0]!;
+    if (allMatches.length > 1) {
+      const labels = await Promise.all(
+        allMatches.map((each) => projectLabel(each.projectId)),
+      );
+      throw new PluginCliError(
+        `Multiple projects have a specialist named "${rawName}" (${labels.join(", ")}). Pass --project <id-or-name> to choose one.`,
+        { code: "ambiguous_specialist" },
+      );
+    }
+    throw new PluginCliError(await unknownSpecialistMessage(rawName, ctxProjectId), {
+      code: "specialist_not_found",
+      hint: "Run `bb specialists list --all` to see the names.",
+    });
   }
   const jsonOption = {
     type: "boolean",
@@ -993,9 +1233,51 @@ export default async function plugin(bb: BbPluginApi) {
       commands: {
         list: cliCommand({
           summary: "List specialists",
-          options: { json: jsonOption },
-          async run(input) {
-            const specialists = await readSpecialists();
+          options: {
+            project: {
+              type: "string",
+              description: "Only show specialists scoped to this project (id or name)",
+            },
+            global: {
+              type: "boolean",
+              description: "Only show global specialists",
+            },
+            all: {
+              type: "boolean",
+              description: "Show all specialists across global and every project",
+            },
+            json: jsonOption,
+          },
+          async run(input, ctx) {
+            const { project, global: globalOnly, all } = input.options;
+            const filterCount =
+              (project !== undefined ? 1 : 0) +
+              (globalOnly === true ? 1 : 0) +
+              (all === true ? 1 : 0);
+            if (filterCount > 1) {
+              throw new PluginCliError(
+                "Cannot combine --project, --global, and --all.",
+                { code: "invalid_value" },
+              );
+            }
+            const stored = await readSpecialists();
+            let specialists: Specialist[];
+            if (all === true) {
+              specialists = stored;
+            } else if (globalOnly === true) {
+              specialists = stored.filter((each) => each.projectId === null);
+            } else if (project !== undefined) {
+              const target = await requireProject(project);
+              specialists = stored.filter(
+                (each) => each.projectId === target.id,
+              );
+            } else if (ctx.projectId !== undefined) {
+              specialists = stored.filter((each) =>
+                isVisibleInProject(each, ctx.projectId ?? null),
+              );
+            } else {
+              specialists = stored;
+            }
             if (input.options.json) {
               return { exitCode: 0, stdout: JSON.stringify(specialists) };
             }
@@ -1006,10 +1288,17 @@ export default async function plugin(bb: BbPluginApi) {
                   ? "No specialists. Add one on the Specialists page or with `bb specialists add`."
                   : (
                       await Promise.all(
-                        specialists.map(
-                          async (each) =>
-                            `@${each.name}  [${describeModel(each)}, ${each.permissionMode}${each.hostId === null ? "" : `, on ${await machineLabel(each.hostId)}`}]  ${each.description}`,
-                        ),
+                        specialists.map(async (each) => {
+                          const scope =
+                            each.projectId === null
+                              ? ""
+                              : `project: ${await projectLabel(each.projectId)}, `;
+                          const machine =
+                            each.hostId === null
+                              ? ""
+                              : `, on ${await machineLabel(each.hostId)}`;
+                          return `@${each.name}  [${scope}${describeModel(each)}, ${each.permissionMode}${machine}]  ${each.description}`;
+                        }),
                       )
                     ).join("\n"),
             };
@@ -1018,15 +1307,30 @@ export default async function plugin(bb: BbPluginApi) {
         show: cliCommand({
           summary: "Show one specialist, including its prompt",
           positionals: [nameArg],
-          options: { json: jsonOption },
-          async run(input) {
-            const specialist = await requireSpecialist(input.positionals.name);
+          options: {
+            project: {
+              type: "string",
+              description: "Project id or name when selecting a project-scoped specialist",
+            },
+            global: {
+              type: "boolean",
+              description: "Select the global specialist",
+            },
+            json: jsonOption,
+          },
+          async run(input, ctx) {
+            const specialist = await requireSpecialist(input.positionals.name, {
+              project: input.options.project,
+              global: input.options.global,
+              ctxProjectId: ctx.projectId,
+            });
             return {
               exitCode: 0,
               stdout: input.options.json
                 ? JSON.stringify(specialist)
                 : [
                     `@${specialist.name}`,
+                    `Scope: ${await projectLabel(specialist.projectId)}`,
                     `Description: ${specialist.description}`,
                     `Model: ${describeModel(specialist)}`,
                     `Permissions: ${specialist.permissionMode}`,
@@ -1083,6 +1387,11 @@ export default async function plugin(bb: BbPluginApi) {
               description:
                 "Machine id or name to run on (see `bb machine list`); omit to follow the requester's machine",
             },
+            project: {
+              type: "string",
+              description:
+                "Project id or name to scope this specialist to (see `bb project list`); omit for global",
+            },
             json: jsonOption,
           },
           async run(input) {
@@ -1090,6 +1399,10 @@ export default async function plugin(bb: BbPluginApi) {
               input.options.machine === undefined
                 ? null
                 : await requireMachine(input.options.machine);
+            const project =
+              input.options.project === undefined
+                ? null
+                : await requireProject(input.options.project);
             const parsed = specialistSchema.safeParse({
               name: normalizeName(input.positionals.name),
               description: input.options.description,
@@ -1099,6 +1412,7 @@ export default async function plugin(bb: BbPluginApi) {
               reasoningLevel: input.options["reasoning-level"] ?? null,
               permissionMode: input.options["permission-mode"],
               hostId: machine?.id ?? null,
+              projectId: project?.id ?? null,
             });
             if (!parsed.success) {
               throw new PluginCliError(
@@ -1106,12 +1420,25 @@ export default async function plugin(bb: BbPluginApi) {
                 { code: "invalid_value" },
               );
             }
-            const saved = await saveSpecialist(parsed.data, parsed.data.name);
+            let saved: Specialist;
+            try {
+              saved = await saveSpecialist(parsed.data, {
+                name: parsed.data.name,
+                projectId: parsed.data.projectId,
+              });
+            } catch (cause) {
+              throw new PluginCliError(
+                cause instanceof Error ? cause.message : String(cause),
+                { code: "already_exists" },
+              );
+            }
+            const scopeSuffix =
+              project === null ? "" : `, project ${project.name}`;
             return {
               exitCode: 0,
               stdout: input.options.json
                 ? JSON.stringify(saved)
-                : `Saved @${saved.name} [${describeModel(saved)}${machine === null ? "" : `, on ${machine.name}`}]`,
+                : `Saved @${saved.name} [${describeModel(saved)}${machine === null ? "" : `, on ${machine.name}`}${scopeSuffix}]`,
             };
           },
         }),
@@ -1184,10 +1511,29 @@ export default async function plugin(bb: BbPluginApi) {
               description:
                 "Clear the pinned machine so the specialist follows the requester's machine",
             },
+            scope: {
+              type: "string",
+              description:
+                "Project id or name of the existing specialist to update, when multiple projects share the same name",
+            },
+            project: {
+              type: "string",
+              description:
+                "Scope this specialist to a project (id or name, see `bb project list`)",
+            },
+            "clear-project": {
+              type: "boolean",
+              aliases: ["global"],
+              description:
+                "Clear the project scope so the specialist becomes global",
+            },
             json: jsonOption,
           },
-          async run(input) {
-            const existing = await requireSpecialist(input.positionals.name);
+          async run(input, ctx) {
+            const existing = await requireSpecialist(input.positionals.name, {
+              project: input.options.scope,
+              ctxProjectId: ctx.projectId,
+            });
             const {
               rename,
               description,
@@ -1195,6 +1541,7 @@ export default async function plugin(bb: BbPluginApi) {
               provider,
               model,
               machine: rawMachine,
+              project: rawProject,
             } = input.options;
             const rawReasoningLevel = input.options["reasoning-level"];
             const permissionMode = input.options["permission-mode"];
@@ -1203,6 +1550,7 @@ export default async function plugin(bb: BbPluginApi) {
             const clearReasoningLevel =
               input.options["clear-reasoning-level"] === true;
             const clearMachine = input.options["clear-machine"] === true;
+            const clearProject = input.options["clear-project"] === true;
 
             if (provider !== undefined && clearProvider) {
               throw new PluginCliError(
@@ -1228,6 +1576,12 @@ export default async function plugin(bb: BbPluginApi) {
                 { code: "invalid_value" },
               );
             }
+            if (rawProject !== undefined && clearProject) {
+              throw new PluginCliError(
+                "Cannot combine --project with --clear-project.",
+                { code: "invalid_value" },
+              );
+            }
 
             const hasChange =
               rename !== undefined ||
@@ -1238,14 +1592,16 @@ export default async function plugin(bb: BbPluginApi) {
               rawReasoningLevel !== undefined ||
               permissionMode !== undefined ||
               rawMachine !== undefined ||
+              rawProject !== undefined ||
               clearProvider ||
               clearModel ||
               clearReasoningLevel ||
-              clearMachine;
+              clearMachine ||
+              clearProject;
             if (!hasChange) {
               throw new PluginCliError("No changes specified.", {
                 code: "invalid_value",
-                hint: "Pass at least one option to update (e.g. --prompt, --description, --model, --rename).",
+                hint: "Pass at least one option to update (e.g. --prompt, --description, --model, --rename, --project).",
               });
             }
 
@@ -1253,6 +1609,10 @@ export default async function plugin(bb: BbPluginApi) {
               rawMachine === undefined
                 ? null
                 : await requireMachine(rawMachine);
+            const resolvedProject =
+              rawProject === undefined
+                ? null
+                : await requireProject(rawProject);
             const nextProviderId = clearProvider
               ? null
               : provider === undefined
@@ -1276,6 +1636,11 @@ export default async function plugin(bb: BbPluginApi) {
               : resolvedMachine !== null
                 ? resolvedMachine.id
                 : existing.hostId;
+            const nextProjectId = clearProject
+              ? null
+              : resolvedProject !== null
+                ? resolvedProject.id
+                : existing.projectId;
 
             const parsed = specialistSchema.safeParse({
               name: rename === undefined ? existing.name : normalizeName(rename),
@@ -1290,6 +1655,7 @@ export default async function plugin(bb: BbPluginApi) {
                   ? existing.permissionMode
                   : permissionMode,
               hostId: nextHostId,
+              projectId: nextProjectId,
             });
             if (!parsed.success) {
               throw new PluginCliError(
@@ -1300,7 +1666,10 @@ export default async function plugin(bb: BbPluginApi) {
 
             let saved: Specialist;
             try {
-              saved = await saveSpecialist(parsed.data, existing.name);
+              saved = await saveSpecialist(parsed.data, {
+                name: existing.name,
+                projectId: existing.projectId,
+              });
             } catch (cause) {
               throw new PluginCliError(
                 cause instanceof Error ? cause.message : String(cause),
@@ -1312,6 +1681,10 @@ export default async function plugin(bb: BbPluginApi) {
               saved.hostId === null
                 ? ""
                 : `, on ${resolvedMachine?.name ?? (await machineLabel(saved.hostId))}`;
+            const scopeSuffix =
+              saved.projectId === null
+                ? ""
+                : `, project ${resolvedProject?.name ?? (await projectLabel(saved.projectId))}`;
             const label =
               saved.name === existing.name
                 ? `@${saved.name}`
@@ -1320,21 +1693,39 @@ export default async function plugin(bb: BbPluginApi) {
               exitCode: 0,
               stdout: input.options.json
                 ? JSON.stringify(saved)
-                : `Updated ${label} [${describeModel(saved)}${machineSuffix}]`,
+                : `Updated ${label} [${describeModel(saved)}${machineSuffix}${scopeSuffix}]`,
             };
           },
         }),
         remove: cliCommand({
           summary: "Remove a specialist",
           positionals: [nameArg],
-          options: { json: jsonOption },
-          async run(input) {
-            const specialist = await requireSpecialist(input.positionals.name);
-            await removeSpecialist(specialist.name);
+          options: {
+            project: {
+              type: "string",
+              description: "Project id or name when removing a project-scoped specialist",
+            },
+            global: {
+              type: "boolean",
+              description: "Remove the global specialist",
+            },
+            json: jsonOption,
+          },
+          async run(input, ctx) {
+            const specialist = await requireSpecialist(input.positionals.name, {
+              project: input.options.project,
+              global: input.options.global,
+              ctxProjectId: ctx.projectId,
+            });
+            await removeSpecialist(specialist.name, specialist.projectId);
             return {
               exitCode: 0,
               stdout: input.options.json
-                ? JSON.stringify({ removed: true, name: specialist.name })
+                ? JSON.stringify({
+                    removed: true,
+                    name: specialist.name,
+                    projectId: specialist.projectId,
+                  })
                 : `Removed @${specialist.name}`,
             };
           },
@@ -1381,7 +1772,15 @@ export default async function plugin(bb: BbPluginApi) {
             json: jsonOption,
           },
           async run(input, ctx) {
-            const specialist = await requireSpecialist(input.positionals.name);
+            const project =
+              input.options.project === undefined
+                ? undefined
+                : (await requireProject(input.options.project)).id;
+            const specialist = await requireSpecialist(input.positionals.name, {
+              project,
+              ctxProjectId: ctx.projectId,
+              strictScope: true,
+            });
             const task = input.options.task.trim();
             if (task === "" || task.length > MAX_TASK_CHARS) {
               throw new PluginCliError(
@@ -1422,10 +1821,6 @@ export default async function plugin(bb: BbPluginApi) {
               input.options.machine === undefined
                 ? undefined
                 : (await requireMachine(input.options.machine)).id;
-            const project =
-              input.options.project === undefined
-                ? undefined
-                : (await requireProject(input.options.project)).id;
             const threadId = await handoff({
               specialist,
               task,
