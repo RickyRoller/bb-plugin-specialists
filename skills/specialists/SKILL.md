@@ -59,7 +59,7 @@ bb specialists handoff <name> --task <brief> [--provider <id>] [--model <id>] [-
 ```
 
 - Names are lowercase letters, digits, and dashes, up to 32 characters. A
-  leading `@` is ignored.
+  leading `@` or `!` is ignored.
 - Use `update` to edit an existing specialist in place (including renaming with
   `--rename`): omitted fields stay as they are, and `--clear-*` resets an
   optional field back to default. Do not remove and recreate a specialist to

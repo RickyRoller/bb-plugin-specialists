@@ -166,7 +166,7 @@ const SPECIALISTS_CHANGED = "specialists-changed";
 const MAX_TASK_CHARS = 100_000;
 
 function normalizeName(raw: string): string {
-  return raw.trim().replace(/^@/u, "").toLowerCase();
+  return raw.trim().replace(/^[@!]/u, "").toLowerCase();
 }
 
 /** From a thread, "<specialist> - <thread title>"; else the task's first line. */
@@ -759,6 +759,7 @@ export default async function plugin(bb: BbPluginApi) {
   bb.ui.registerMentionProvider({
     id: "specialist",
     label: "Specialists",
+    triggers: ["@", "!"],
     async search({ query }) {
       const needle = query.trim().toLowerCase();
       const specialists = await readSpecialists();
@@ -799,7 +800,7 @@ export default async function plugin(bb: BbPluginApi) {
       specialist: z
         .string()
         .min(1)
-        .describe("The specialist's name, as mentioned (without the @)."),
+        .describe("The specialist's name, as mentioned (without the @ or !)."),
       task: z
         .string()
         .trim()

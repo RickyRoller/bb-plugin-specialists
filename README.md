@@ -68,7 +68,9 @@ the `specialists_handoff` RPC pass the target `projectId` with a null
 
 ## What a mention does
 
-1. The `@` menu in the composer lists specialists under **Specialists**.
+1. Both `@` and `!` open the mention menu for specialists under **Specialists**.
+   Use `!` when you want a specialists-only menu without threads, projects, or
+   files mixed in.
 2. On send, the mention attaches agent-only context that tells the thread's
    agent to delegate instead of doing the work.
 3. The agent calls the `specialist_handoff` tool with a self-contained task
