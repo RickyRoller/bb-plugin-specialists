@@ -241,6 +241,19 @@ function handoffTitle(
   return `${specialist.name}: ${summary}`;
 }
 
+/** Formats an AI-generated title as "<specialist>: <title>", avoiding double prefixes. */
+function formatGeneratedHandoffTitle(
+  specialistName: string,
+  generatedTitle: string,
+): string {
+  const trimmed = generatedTitle.trim();
+  const escaped = specialistName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const stripped = trimmed
+    .replace(new RegExp(`^@?${escaped}\\s*[:\\-–—]\\s*`, "i"), "")
+    .trim();
+  return `${specialistName}: ${(stripped || trimmed).slice(0, 80)}`;
+}
+
 function handoffPrompt(
   specialist: Specialist,
   task: string,
@@ -589,10 +602,36 @@ export default async function plugin(bb: BbPluginApi) {
     if (parent !== null || args.reportedByCaller === true) {
       await setChildNotifications(thread.id);
     }
+    generateHandoffTitle(thread.id, specialist.name);
     bb.log.info(
       `handed off to ${specialist.name} on ${describeModel(execution)}${machine === null ? "" : ` on ${machine.name}`}: ${thread.id}`,
     );
     return thread.id;
+  }
+
+  /**
+   * Replaces the placeholder handoff title in the background with
+   * "<specialist>: <BB-generated title>", keeping the placeholder on failure.
+   */
+  function generateHandoffTitle(threadId: string, specialistName: string): void {
+    if (typeof bb.sdk.threads.experimental_regenerateTitle !== "function") {
+      return;
+    }
+    void Promise.resolve()
+      .then(() => bb.sdk.threads.experimental_regenerateTitle({ threadId }))
+      .then(async (updated) => {
+        const raw = updated.title?.trim();
+        if (!raw) return;
+        const title = formatGeneratedHandoffTitle(specialistName, raw);
+        if (title === updated.title) return;
+        await bb.sdk.threads.update({ threadId, title });
+      })
+      .catch((error) => {
+        const message = error instanceof Error ? error.message : String(error);
+        bb.log.warn(
+          `could not generate specialist title for ${threadId}: ${message}`,
+        );
+      });
   }
 
   function handoffReceipt(
