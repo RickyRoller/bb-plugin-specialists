@@ -44,8 +44,11 @@ A mention is a request to delegate. Do not do the mentioned work yourself.
    `bb thread output <id>` and relay it.
 6. For follow-up work for the same specialist, call `specialist_handoff` again
    with `thread: "<id>"` of the earlier handoff. The task goes to that thread,
-   so the specialist keeps its context (devices, files, findings). Start a new
-   thread only for unrelated work.
+   so the specialist keeps its context (devices, files, findings). When the
+   specialist is still running a turn, pass `mode: "steer"` to inject scope
+   changes or course corrections into the active turn right away (falls back to
+   queueing if unsupported), or `mode: "queue"` (default) to wait until the
+   current turn finishes. Start a new thread only for unrelated work.
 
 ## Commands
 

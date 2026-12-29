@@ -6,7 +6,9 @@ import {
 } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
 
-async function setup() {
+async function setup(options: {
+  sendResult?: (args: any) => Record<string, unknown>;
+} = {}) {
   let spawns = 0;
   const threads = new Map<string, ReturnType<typeof makeThreadResponse>>();
   const metadata = new Map<string, Record<string, unknown>>();
@@ -40,7 +42,8 @@ async function setup() {
           metadata.set(thread.id, args.pluginMetadata as Record<string, unknown>);
           return thread;
         },
-        send: async () => ({}) as any,
+        send: async (args) =>
+          (options.sendResult ? options.sendResult(args) : {}) as any,
       },
       plugins: { callRpc: async () => ({ ok: true }) },
     },
@@ -68,7 +71,11 @@ async function setup() {
     typeof result === "string"
       ? result
       : (result as { content: { text: string }[] }).content[0]!.text;
-  return { host, call, text, spawns: () => spawns };
+  const setStatus = (threadId: string, status: "active" | "idle") => {
+    const existing = threads.get(threadId);
+    if (existing) threads.set(threadId, { ...existing, status });
+  };
+  return { host, call, text, spawns: () => spawns, setStatus };
 }
 
 test("a follow-up with `thread` goes to the same specialist thread instead of spawning", async () => {
@@ -150,7 +157,7 @@ test("specialists_handoff with `thread` follows up a lane's handoff", async () =
       parentThreadId: "lane-1",
       thread: threadId,
     });
-    assert.deepEqual(result, { threadId });
+    assert.deepEqual(result, { threadId, delivery: "started" });
     assert.equal(s.spawns(), 1);
     const sent = s.host.harness.inspection.sdk.callsTo("threads.send")[0]![0] as any;
     assert.equal(sent.threadId, threadId);
@@ -179,7 +186,10 @@ test("specialists_handoff with `thread` and no parent names the requester", asyn
         ...input,
       }) as Promise<{ threadId: string }>;
     const { threadId } = await rpc({});
-    assert.deepEqual(await rpc({ task: "Next", thread: threadId }), { threadId });
+    assert.deepEqual(await rpc({ task: "Next", thread: threadId }), {
+      threadId,
+      delivery: "started",
+    });
     const sent = s.host.harness.inspection.sdk.callsTo("threads.send")[0]![0] as any;
     assert.equal(sent.senderThreadId, undefined);
     assert.match(sent.input[0].text, /^Follow-up task from The sage "Dev"\./);
@@ -206,6 +216,105 @@ test("specialists_handoff with `thread` and no parent names the requester", asyn
     }
     assert.equal(s.host.harness.inspection.sdk.callsTo("threads.send").length, 1);
     assert.equal(s.spawns(), 2);
+  } finally {
+    await s.host.harness.lifecycle.dispose();
+  }
+});
+
+test("follow-up mode controls steer vs queue delivery and surfaces the outcome", async () => {
+  let nextSendResult: Record<string, unknown> = { ok: true, delivery: "sent", messageSequence: 2 };
+  const s = await setup({ sendResult: () => nextSendResult });
+  try {
+    await s.call({ specialist: "device-validator", task: "Build v1" });
+    s.setStatus("worker-1", "active");
+
+    // Steer into an active turn.
+    const steered = await s.call({
+      specialist: "device-validator",
+      task: "Also support Anim Lab",
+      thread: "worker-1",
+      mode: "steer",
+    });
+    assert.match(s.text(steered), /^Steered @device-validator's active turn in thread worker-1/);
+    const send1 = s.host.harness.inspection.sdk.callsTo("threads.send")[0]![0] as any;
+    assert.equal(send1.mode, "steer-if-supported");
+
+    // Steer requested, but provider fell back to queueing.
+    nextSendResult = { ok: true, delivery: "queued", queuedMessage: { id: "q1" } };
+    const fellBack = await s.call({
+      specialist: "device-validator",
+      task: "Include HUD too",
+      thread: "worker-1",
+      mode: "steer",
+    });
+    assert.match(
+      s.text(fellBack),
+      /^Queued the follow-up for @device-validator behind its active turn in thread worker-1 \(steering mid-turn was not supported/,
+    );
+
+    // Explicit queue while active.
+    const queued = await s.call({
+      specialist: "device-validator",
+      task: "Run regression suite next",
+      thread: "worker-1",
+      mode: "queue",
+    });
+    assert.match(
+      s.text(queued),
+      /^Queued the follow-up for @device-validator behind its active turn in thread worker-1 \(reference/,
+    );
+    const send3 = s.host.harness.inspection.sdk.callsTo("threads.send")[2]![0] as any;
+    assert.equal(send3.mode, "queue-if-active");
+
+    // Steer on an idle thread starts a new turn.
+    s.setStatus("worker-1", "idle");
+    nextSendResult = { ok: true, delivery: "sent", messageSequence: 5 };
+    const started = await s.call({
+      specialist: "device-validator",
+      task: "Start phase 2",
+      thread: "worker-1",
+      mode: "steer",
+    });
+    assert.match(s.text(started), /^Sent the follow-up to @device-validator in thread worker-1/);
+
+    // Reject mode when thread is omitted (tool & RPC).
+    const toolErr = (await s.call({
+      specialist: "device-validator",
+      task: "Fresh task",
+      mode: "steer",
+    })) as any;
+    assert.equal(toolErr.isError, true);
+    assert.match(s.text(toolErr), /only applies when `thread` is provided/);
+
+    await assert.rejects(
+      s.host.harness.behavior.callRpc("specialists_handoff", {
+        ...rpcBase,
+        specialist: "device-validator",
+        mode: "steer",
+      }),
+      /only applies when `thread` is provided/,
+    );
+
+    // RPC surfaces delivery outcome for steered & queued follow-ups.
+    const rpc = (input: Record<string, unknown>) =>
+      s.host.harness.behavior.callRpc("specialists_handoff", {
+        ...rpcBase,
+        specialist: "device-validator",
+        ...input,
+      });
+    const spawned = (await rpc({})) as { threadId: string; delivery?: string };
+    assert.equal(spawned.delivery, "started");
+    s.setStatus(spawned.threadId, "active");
+    nextSendResult = { ok: true, delivery: "sent", messageSequence: 3 };
+    assert.deepEqual(
+      await rpc({ task: "Pivot now", thread: spawned.threadId, mode: "steer" }),
+      { threadId: spawned.threadId, delivery: "steered" },
+    );
+    nextSendResult = { ok: true, delivery: "queued", queuedMessage: { id: "q2" } };
+    assert.deepEqual(
+      await rpc({ task: "Next step", thread: spawned.threadId, mode: "queue" }),
+      { threadId: spawned.threadId, delivery: "queued" },
+    );
   } finally {
     await s.host.harness.lifecycle.dispose();
   }

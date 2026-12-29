@@ -87,6 +87,12 @@ const modelSelectionSchema = z.object({
   reasoningLevel: reasoningLevelSchema,
 });
 
+const followUpModeSchema = z.enum(["steer", "queue"]);
+type FollowUpMode = z.infer<typeof followUpModeSchema>;
+
+const followUpDeliverySchema = z.enum(["started", "steered", "queued"]);
+type FollowUpDelivery = z.infer<typeof followUpDeliverySchema>;
+
 const handoffInputSchema = z.object({
   specialist: z.string(),
   task: z.string().trim().min(1).max(100_000),
@@ -104,6 +110,9 @@ const handoffInputSchema = z.object({
   machine: z.string().trim().min(1).optional(),
   // Optional: send the task as a follow-up to this earlier handoff thread.
   thread: z.string().trim().min(1).optional(),
+  // Optional (with `thread`): "steer" injects into an active turn when supported;
+  // "queue" (default) waits behind an active turn.
+  mode: followUpModeSchema.optional(),
 });
 const keyedHandoffResultSchema = z.object({
   status: z.enum(["started", "failed", "uncertain"]),
@@ -143,7 +152,10 @@ export const rpcContract = defineRpcContract({
   // parent. The caller tracks the returned thread and reads its result.
   specialists_handoff: {
     input: handoffInputSchema,
-    output: z.object({ threadId: z.string() }),
+    output: z.object({
+      threadId: z.string(),
+      delivery: followUpDeliverySchema.optional(),
+    }),
   },
   // Versioned, idempotent handoff used by Envoy readiness monitors.
   specialists_handoff_capabilities: {
@@ -151,7 +163,7 @@ export const rpcContract = defineRpcContract({
     output: z.object({ keyedHandoffVersion: z.literal(1) }),
   },
   specialists_handoff_keyed: {
-    input: handoffInputSchema.omit({ thread: true }).extend({
+    input: handoffInputSchema.omit({ thread: true, mode: true }).extend({
       handoffKey: z.string().min(1).max(200),
       parentThreadId: z.string(),
       // Explicit user-confirmed recovery after a fresh search finds no worker.
@@ -642,7 +654,27 @@ export default async function plugin(bb: BbPluginApi) {
     return [
       `Handed off to @${specialist.name} on ${describeModel(execution)} in thread ${threadId} (reference it to the user as @thread:${threadId}).`,
       `You are notified when it finishes. Then read its result with \`bb thread output ${threadId}\` and relay it to the user. Do not do the handed-off work yourself in the meantime.`,
-      `For follow-up work for @${specialist.name}, call specialist_handoff again with \`thread: "${threadId}"\` so it keeps its context. Start a new thread only for unrelated work.`,
+      `For follow-up work for @${specialist.name}, call specialist_handoff again with \`thread: "${threadId}"\` (and \`mode: "steer"\` to redirect an active turn or \`mode: "queue"\` to wait for it to finish) so it keeps its context. Start a new thread only for unrelated work.`,
+    ].join("\n");
+  }
+
+  function followUpReceipt(
+    specialist: Specialist,
+    threadId: string,
+    delivery: FollowUpDelivery,
+    requestedMode: FollowUpMode,
+  ): string {
+    const headline =
+      delivery === "steered"
+        ? `Steered @${specialist.name}'s active turn in thread ${threadId} (reference it to the user as @thread:${threadId}).`
+        : delivery === "queued"
+          ? requestedMode === "steer"
+            ? `Queued the follow-up for @${specialist.name} behind its active turn in thread ${threadId} (steering mid-turn was not supported; reference it to the user as @thread:${threadId}).`
+            : `Queued the follow-up for @${specialist.name} behind its active turn in thread ${threadId} (reference it to the user as @thread:${threadId}).`
+          : `Sent the follow-up to @${specialist.name} in thread ${threadId} (reference it to the user as @thread:${threadId}).`;
+    return [
+      headline,
+      `You are notified when it finishes. Then read its result with \`bb thread output ${threadId}\` and relay it to the user. Do not do the handed-off work yourself in the meantime.`,
     ].join("\n");
   }
 
@@ -653,8 +685,11 @@ export default async function plugin(bb: BbPluginApi) {
     threadId: string;
     callerThreadId: string | null;
     requestedBy?: string;
-  }): Promise<void> {
+    mode?: FollowUpMode;
+  }): Promise<FollowUpDelivery> {
     const { specialist, task, threadId, callerThreadId, requestedBy } = args;
+    const mode: FollowUpMode = args.mode ?? "queue";
+    const sdkMode = mode === "steer" ? "steer-if-supported" : "queue-if-active";
     const [thread, batch] = await Promise.all([
       bb.sdk.threads.get({ threadId }),
       bb.sdk.threads.experimental_listPluginMetadata({
@@ -685,10 +720,9 @@ export default async function plugin(bb: BbPluginApi) {
         : requestedBy !== undefined
           ? `Follow-up task from ${requestedBy}.`
           : "Follow-up task.";
-    await bb.sdk.threads.send({
+    const sendResult = await bb.sdk.threads.send({
       threadId,
-      // Queue behind a running turn rather than steer it mid-task.
-      mode: "queue-if-active",
+      mode: sdkMode,
       input: [
         {
           type: "text",
@@ -702,7 +736,25 @@ export default async function plugin(bb: BbPluginApi) {
       ],
       ...(callerThreadId === null ? {} : { senderThreadId: callerThreadId }),
     } as unknown as Parameters<typeof bb.sdk.threads.send>[0]);
-    bb.log.info(`followed up with ${specialist.name}: ${threadId}`);
+    const wasActive = thread.status === "active";
+    const rawDelivery = (sendResult as { delivery?: unknown } | undefined)
+      ?.delivery;
+    const delivery: FollowUpDelivery =
+      rawDelivery === "queued"
+        ? "queued"
+        : rawDelivery === "sent"
+          ? wasActive && mode === "steer"
+            ? "steered"
+            : "started"
+          : wasActive
+            ? mode === "steer"
+              ? "steered"
+              : "queued"
+            : "started";
+    bb.log.info(
+      `followed up with ${specialist.name}: ${threadId} (mode=${mode}, delivery=${delivery})`,
+    );
+    return delivery;
   }
 
   const handoffDb = bb.storage.database();
@@ -858,6 +910,7 @@ export default async function plugin(bb: BbPluginApi) {
       override,
       machine,
       thread,
+      mode,
     }) => {
       const specialist = await findSpecialist(name, projectId);
       if (specialist === null) {
@@ -873,14 +926,20 @@ export default async function plugin(bb: BbPluginApi) {
             "A follow-up runs on the thread's existing model and machine. Omit override, machine and handoffKey, or omit `thread` to start a new handoff.",
           );
         }
-        await followUp({
+        const delivery = await followUp({
           specialist,
           task,
           threadId: thread,
           callerThreadId: parentThreadId ?? null,
           requestedBy,
+          ...(mode === undefined ? {} : { mode }),
         });
-        return { threadId: thread };
+        return { threadId: thread, delivery };
+      }
+      if (mode !== undefined) {
+        throw new Error(
+          "Follow-up `mode` only applies when `thread` is provided. Omit `mode` to start a new handoff.",
+        );
       }
       const threadId = await handoff({
         specialist,
@@ -894,7 +953,7 @@ export default async function plugin(bb: BbPluginApi) {
         ...(machine === undefined ? {} : { machine }),
         reportedByCaller: true,
       });
-      return { threadId };
+      return { threadId, delivery: "started" as const };
     },
     machines_list: async () => ({
       machines: (await bb.sdk.hosts.list()).map((host) => ({
@@ -1034,9 +1093,24 @@ export default async function plugin(bb: BbPluginApi) {
         .describe(
           "The id of a thread you already handed off to this specialist. Sends the task there as a follow-up, so it keeps its context (devices, files, findings). Prefer this for follow-ups; omit it to start a new thread for unrelated work. Cannot be combined with model, provider, reasoningLevel, machine or project.",
         ),
+      mode: followUpModeSchema
+        .optional()
+        .describe(
+          'Only valid with `thread`: how to deliver the follow-up if the specialist is still running a turn. Use "steer" to inject into the active turn right away (for scope changes, course corrections, or urgent updates to in-flight work; falls back to queueing if the provider does not support steering, or starts a new turn if idle). Use "queue" (default) to wait until the current turn finishes before starting this follow-up (for independent next steps).',
+        ),
     }),
     async execute(
-      { specialist: name, task, model, provider, reasoningLevel, machine, project, thread },
+      {
+        specialist: name,
+        task,
+        model,
+        provider,
+        reasoningLevel,
+        machine,
+        project,
+        thread,
+        mode,
+      },
       { threadId, projectId },
     ) {
       const override = {
@@ -1080,12 +1154,14 @@ export default async function plugin(bb: BbPluginApi) {
             isError: true,
           };
         }
+        let delivery: FollowUpDelivery;
         try {
-          await followUp({
+          delivery = await followUp({
             specialist,
             task,
             threadId: thread,
             callerThreadId: threadId,
+            ...(mode === undefined ? {} : { mode }),
           });
         } catch (error) {
           return {
@@ -1098,10 +1174,18 @@ export default async function plugin(bb: BbPluginApi) {
             isError: true,
           };
         }
-        return [
-          `Sent the follow-up to @${specialist.name} in thread ${thread} (reference it to the user as @thread:${thread}).`,
-          `You are notified when it finishes. Then read its result with \`bb thread output ${thread}\` and relay it to the user. Do not do the handed-off work yourself in the meantime.`,
-        ].join("\n");
+        return followUpReceipt(specialist, thread, delivery, mode ?? "queue");
+      }
+      if (mode !== undefined) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: "Follow-up `mode` only applies when `thread` is provided. Omit `mode` to start a new handoff.",
+            },
+          ],
+          isError: true,
+        };
       }
       const targetProjectId =
         project === undefined
