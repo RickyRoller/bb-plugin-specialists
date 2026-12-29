@@ -1,0 +1,170 @@
+#!/bin/sh
+exec node --input-type=module - <<'EOF'
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import path from "node:path";
+
+function git(args, opts = {}) {
+  return execFileSync("git", args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+    ...opts,
+  });
+}
+
+function gitOk(args) {
+  try {
+    execFileSync("git", args, { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isAmend() {
+  try {
+    const ppid = String(process.ppid);
+    const cmd = execFileSync("ps", ["-o", "args=", "-p", ppid], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return /(?:^|\s)--amend(?:\s|$)/.test(cmd);
+  } catch {
+    return false;
+  }
+}
+
+function main() {
+  if (process.env.SKIP_VERSION_BUMP === "1" || process.env.SKIP_VERSION_BUMP === "true") {
+    return;
+  }
+
+  const gitDir = git(["rev-parse", "--git-dir"]).trim();
+  const inProgressMarkers = [
+    "MERGE_HEAD",
+    "REBASE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+  ];
+  if (inProgressMarkers.some((marker) => existsSync(path.join(gitDir, marker)))) {
+    return;
+  }
+
+  if (isAmend()) {
+    return;
+  }
+
+  // Skip initial commit (no HEAD yet) or empty staged diff.
+  if (!gitOk(["rev-parse", "--verify", "HEAD"])) {
+    return;
+  }
+  if (gitOk(["diff", "--cached", "--quiet"])) {
+    return;
+  }
+
+  const root = git(["rev-parse", "--show-toplevel"]).trim();
+  const pkgPath = path.join(root, "package.json");
+  if (!existsSync(pkgPath)) {
+    return;
+  }
+
+  // Do not clobber unstaged edits in package.json.
+  if (!gitOk(["diff", "--quiet", "--", "package.json"])) {
+    console.error("[version] Skipping auto-bump: package.json has unstaged changes.");
+    return;
+  }
+
+  let headPkg;
+  try {
+    headPkg = JSON.parse(git(["show", "HEAD:package.json"]));
+  } catch {
+    return;
+  }
+
+  const pkgText = readFileSync(pkgPath, "utf8");
+  const pkg = JSON.parse(pkgText);
+  if (typeof headPkg.version !== "string" || typeof pkg.version !== "string") {
+    return;
+  }
+
+  // Respect manual version bumps already staged in this commit.
+  if (pkg.version !== headPkg.version) {
+    return;
+  }
+
+  const match = /^(\d+)\.(\d+)\.(\d+)$/.exec(pkg.version);
+  if (!match) {
+    return;
+  }
+
+  let major = Number(match[1]);
+  let minor = Number(match[2]);
+  let patch = Number(match[3]);
+
+  const requestedBump = (process.env.BUMP || "patch").toLowerCase();
+  let bump = requestedBump;
+  if (bump === "major") {
+    major += 1;
+    minor = 0;
+    patch = 0;
+  } else if (bump === "minor") {
+    minor += 1;
+    patch = 0;
+  } else {
+    if (bump !== "patch") {
+      console.error(`[version] Unknown BUMP="${requestedBump}", falling back to patch.`);
+      bump = "patch";
+    }
+    patch += 1;
+  }
+
+  const nextVersion = `${major}.${minor}.${patch}`;
+  const versionPattern = new RegExp(
+    `("version"\\s*:\\s*")${pkg.version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(")`,
+  );
+  if (!versionPattern.test(pkgText)) {
+    return;
+  }
+  writeFileSync(pkgPath, pkgText.replace(versionPattern, `$1${nextVersion}$2`), "utf8");
+  const toStage = ["package.json"];
+
+  // Keep tracked package-lock.json in sync if it has no unstaged changes.
+  const lockPath = path.join(root, "package-lock.json");
+  if (
+    existsSync(lockPath) &&
+    gitOk(["ls-files", "--error-unmatch", "package-lock.json"]) &&
+    gitOk(["diff", "--quiet", "--", "package-lock.json"])
+  ) {
+    try {
+      const lockText = readFileSync(lockPath, "utf8");
+      const lock = JSON.parse(lockText);
+      let changed = false;
+      if (lock.version === pkg.version) {
+        lock.version = nextVersion;
+        changed = true;
+      }
+      if (lock.packages && lock.packages[""] && lock.packages[""].version === pkg.version) {
+        lock.packages[""].version = nextVersion;
+        changed = true;
+      }
+      if (changed) {
+        writeFileSync(lockPath, JSON.stringify(lock, null, 2) + "\n", "utf8");
+        toStage.push("package-lock.json");
+      }
+    } catch {
+      // Never block commit on lockfile parsing issues.
+    }
+  }
+
+  git(["add", "--", ...toStage]);
+  console.error(`[version] ${pkg.version} -> ${nextVersion} (${bump})`);
+}
+
+try {
+  main();
+} catch (err) {
+  console.error(`[version] Skipping auto-bump due to error: ${err instanceof Error ? err.message : String(err)}`);
+}
+EOF

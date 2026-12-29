@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-specialists",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "engines": {
     "bb": ">=0.45",
@@ -49,7 +49,8 @@
   },
   "scripts": {
     "test": "node --import tsx --test keyed-handoff.test.ts machine-handoff.test.ts follow-up.test.ts project-handoff.test.ts reasoning-level.test.ts update.test.ts mention.test.ts project-scope.test.ts title-generation.test.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "prepare": "git config core.hooksPath .githooks 2>/dev/null || true"
   },
   "allowScripts": {
     "better-sqlite3@12.11.1": true
