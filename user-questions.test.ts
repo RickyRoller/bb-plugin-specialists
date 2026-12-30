@@ -63,7 +63,9 @@ test("handoff prompt instructs specialist never to use ask-user-question tools",
     const spawns = host.harness.inspection.sdk.callsTo("threads.spawn");
     assert.equal(spawns.length, 1);
     const prompt = (spawns[0]![0] as { prompt: string }).prompt;
-    assert.match(prompt, /unattended in a specialist thread/i);
+    assert.match(prompt, /specialist thread delegated by a parent/i);
+    assert.match(prompt, /talk to your parent/i);
+    assert.match(prompt, /follow-up on this same thread/i);
     assert.match(prompt, /request_user_input_async/);
     assert.match(prompt, /ask_question/);
   } finally {

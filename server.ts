@@ -267,13 +267,13 @@ function formatGeneratedHandoffTitle(
 }
 
 const SPECIALIST_UNATTENDED_INSTRUCTIONS = [
-  "You are running unattended in a specialist thread that no human user is monitoring.",
+  "You are running in a specialist thread delegated by a parent agent/requester—no human user is monitoring this thread.",
   "Never call any ask-user-question or user-input tool (such as `ask_question`, `AskUserQuestion`, `request_user_input`, or `request_user_input_async`)—nobody will see those prompts.",
-  "If the task brief is ambiguous, contradictory, or blocked on a decision, do not wait for user input: take the safest conservative action within your brief's constraints (or stop before any prohibited action) and report the ambiguity, blocker, and options clearly in your final message to the requester.",
+  "If you have a question, hit a contradiction, or need a decision from the requester, just talk to your parent: stop before any prohibited action and end your turn with your question and options clearly stated in your final message. That message goes straight back to your parent/requester, who can answer you in a follow-up on this same thread.",
 ].join(" ");
 
 const UNATTENDED_QUESTION_ANSWER =
-  "No human user is monitoring this specialist thread. Do not ask the user questions. Proceed conservatively within your brief's constraints (or stop before any prohibited action) and report the ambiguity, blocker, and options clearly in your final message to the requester.";
+  "No human user is monitoring this specialist thread—your parent/requester agent is. Do not use ask-user-question tools. To ask your parent a question or resolve an ambiguity, stop before any prohibited action and end your turn with your question and options in your final message; it will be sent straight back to your parent, who can answer you in a follow-up on this same thread.";
 
 /** Returns true for user-question interactions that no human will see on a specialist thread. */
 export function isUserQuestionInteraction(interaction: {
