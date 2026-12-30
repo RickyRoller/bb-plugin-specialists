@@ -266,6 +266,35 @@ function formatGeneratedHandoffTitle(
   return `${specialistName}: ${(stripped || trimmed).slice(0, 80)}`;
 }
 
+const SPECIALIST_UNATTENDED_INSTRUCTIONS = [
+  "You are running unattended in a specialist thread that no human user is monitoring.",
+  "Never call any ask-user-question or user-input tool (such as `ask_question`, `AskUserQuestion`, `request_user_input`, or `request_user_input_async`)—nobody will see those prompts.",
+  "If the task brief is ambiguous, contradictory, or blocked on a decision, do not wait for user input: take the safest conservative action within your brief's constraints (or stop before any prohibited action) and report the ambiguity, blocker, and options clearly in your final message to the requester.",
+].join(" ");
+
+const UNATTENDED_QUESTION_ANSWER =
+  "No human user is monitoring this specialist thread. Do not ask the user questions. Proceed conservatively within your brief's constraints (or stop before any prohibited action) and report the ambiguity, blocker, and options clearly in your final message to the requester.";
+
+/** Returns true for user-question interactions that no human will see on a specialist thread. */
+export function isUserQuestionInteraction(interaction: {
+  payload: { kind: string };
+  origin?: { kind: string; pluginId?: string; rendererId?: string } | null;
+}): boolean {
+  if (interaction.payload.kind === "user_question") return true;
+  if (interaction.origin?.kind === "plugin") {
+    if (
+      interaction.origin.pluginId === "provider-codex" &&
+      interaction.origin.rendererId === "async-question"
+    ) {
+      return true;
+    }
+    if (interaction.origin.pluginId === "ask-user-question") {
+      return true;
+    }
+  }
+  return false;
+}
+
 function handoffPrompt(
   specialist: Specialist,
   task: string,
@@ -288,6 +317,7 @@ function handoffPrompt(
     specialist.prompt,
     "---",
     `You are the "${specialist.name}" specialist. ${from} You have none of the requester's conversation history: work from the task and the workspace. End with one final message that states your result in full, because that message is what gets reported back.`,
+    SPECIALIST_UNATTENDED_INSTRUCTIONS,
     "## Task",
     task.trim(),
   ].join("\n\n");
@@ -1218,6 +1248,62 @@ export default async function plugin(bb: BbPluginApi) {
         resolveExecution(specialist, override),
       );
     },
+  });
+
+  bb.agents.configure((ctx) => ({
+    tools: ["specialist_handoff"],
+    skills: ["specialists"],
+    ...(ctx.origin.pluginId === "specialists"
+      ? { instructions: SPECIALIST_UNATTENDED_INSTRUCTIONS }
+      : {}),
+  }));
+
+  bb.events.on("interaction.pending", async ({ thread, interaction }) => {
+    if (thread.originPluginId !== "specialists") return;
+    if (interaction.status !== "pending") return;
+    if (!isUserQuestionInteraction(interaction)) return;
+
+    if (
+      interaction.payload.kind === "user_question" &&
+      interaction.payload.questions.length > 0 &&
+      interaction.payload.questions.every((q) => q.allowFreeText)
+    ) {
+      const answers = Object.fromEntries(
+        interaction.payload.questions.map((q) => [
+          q.id,
+          { selected: [], freeText: UNATTENDED_QUESTION_ANSWER },
+        ]),
+      );
+      try {
+        await bb.sdk.threads.interactions.resolve({
+          threadId: thread.id,
+          interactionId: interaction.id,
+          resolution: { kind: "user_answer", answers },
+        });
+        bb.log.warn(
+          `auto-answered user_question interaction ${interaction.id} on unattended specialist thread ${thread.id}`,
+        );
+        return;
+      } catch (err) {
+        bb.log.warn(
+          `failed to auto-answer user_question ${interaction.id} on specialist thread ${thread.id}, falling back to cancel: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    try {
+      await bb.sdk.threads.interactions.cancel({
+        threadId: thread.id,
+        interactionId: interaction.id,
+      });
+      bb.log.warn(
+        `auto-cancelled user-question interaction ${interaction.id} on unattended specialist thread ${thread.id}`,
+      );
+    } catch (err) {
+      bb.log.warn(
+        `failed to cancel user-question interaction ${interaction.id} on specialist thread ${thread.id}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   });
 
   function describeModel(
