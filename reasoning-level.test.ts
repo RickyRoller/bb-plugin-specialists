@@ -264,3 +264,92 @@ test("specialists_handoff takes a provider-specific reasoning level override and
     await host.harness.lifecycle.dispose();
   }
 });
+
+test("handoff with reasoningLevel or model override persists thread execution override via threads.update", async () => {
+  const updates: Record<string, unknown>[] = [];
+  let failNextUpdate = false;
+  const host = createFakePluginHost({
+    pluginId: "specialists",
+    sdk: {
+      hosts: { list: async () => [] as any },
+      threads: {
+        get: async ({ threadId }) =>
+          makeThreadResponse({
+            id: threadId,
+            projectId: "project-1",
+            environmentId: "env-1",
+          }),
+        spawn: async () =>
+          makeThreadResponse({ id: "worker-ovr", projectId: "project-1" }),
+        update: async (args) => {
+          updates.push(args as Record<string, unknown>);
+          if (failNextUpdate) {
+            failNextUpdate = false;
+            throw new Error("catalog temporarily unavailable");
+          }
+          return makeThreadResponse({
+            id: args.threadId,
+            projectId: "project-1",
+          });
+        },
+      },
+      plugins: { callRpc: async () => ({ ok: true }) },
+    },
+  });
+  await plugin(host.bb);
+  try {
+    await host.harness.behavior.callRpc("specialists_save", {
+      specialist: {
+        name: "character-artist",
+        description: "",
+        prompt: "Sculpt",
+        providerId: "codex",
+        model: "gpt-6.3-astra",
+        reasoningLevel: "persistent",
+      },
+      replaces: "character-artist",
+    });
+
+    // Without an override, threads.update is not called for execution overrides.
+    await host.harness.behavior.callRpc("specialists_handoff", {
+      specialist: "character-artist",
+      task: "Default run",
+      projectId: "project-1",
+      environmentId: null,
+      requestedBy: "Test",
+    });
+    assert.equal(updates.length, 0);
+
+    // With a reasoningLevel override, threads.update persists model + reasoningLevel.
+    await host.harness.behavior.callRpc("specialists_handoff", {
+      specialist: "character-artist",
+      task: "Max run",
+      projectId: "project-1",
+      environmentId: null,
+      requestedBy: "Test",
+      override: { reasoningLevel: "max" },
+    });
+    assert.deepEqual(updates, [
+      {
+        threadId: "worker-ovr",
+        model: "gpt-6.3-astra",
+        reasoningLevel: "max",
+      },
+    ]);
+
+    // A transient threads.update failure does not break the handoff.
+    failNextUpdate = true;
+    const res = (await host.harness.behavior.callRpc("specialists_handoff", {
+      specialist: "character-artist",
+      task: "Fallback run",
+      projectId: "project-1",
+      environmentId: null,
+      requestedBy: "Test",
+      override: { reasoningLevel: "low" },
+    })) as { threadId: string };
+    assert.equal(res.threadId, "worker-ovr");
+    assert.equal(updates.length, 2);
+  } finally {
+    await host.harness.lifecycle.dispose();
+  }
+});

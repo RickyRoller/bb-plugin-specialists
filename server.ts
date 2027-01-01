@@ -641,6 +641,7 @@ export default async function plugin(bb: BbPluginApi) {
           : { override: args.override }),
       },
     });
+    await persistExecutionOverride(thread.id, execution, args.override);
     if (parent !== null || args.reportedByCaller === true) {
       await setChildNotifications(thread.id);
     }
@@ -649,6 +650,43 @@ export default async function plugin(bb: BbPluginApi) {
       `handed off to ${specialist.name} on ${describeModel(execution)}${machine === null ? "" : ` on ${machine.name}`}: ${thread.id}`,
     );
     return thread.id;
+  }
+
+  /**
+   * Persists explicit model/reasoning overrides onto the thread record via
+   * `threads.update` so `threads.model_override` and
+   * `threads.reasoning_level_override` reflect per-handoff overrides (BB's
+   * `threads.spawn` records them on the turn request event but leaves the
+   * thread-level override columns null). Best-effort so a catalog hiccup never
+   * breaks the handoff.
+   */
+  async function persistExecutionOverride(
+    threadId: string,
+    execution: Pick<Specialist, "model" | "reasoningLevel">,
+    override: ModelOverride | undefined,
+  ): Promise<void> {
+    if (
+      override === undefined ||
+      (override.model === undefined && override.reasoningLevel === undefined)
+    ) {
+      return;
+    }
+    if (typeof bb.sdk.threads.update !== "function") {
+      return;
+    }
+    const patch: { model?: string; reasoningLevel?: string } = {};
+    if (execution.model !== null) patch.model = execution.model;
+    if (execution.reasoningLevel !== null) {
+      patch.reasoningLevel = execution.reasoningLevel;
+    }
+    if (Object.keys(patch).length === 0) return;
+    try {
+      await bb.sdk.threads.update({ threadId, ...patch });
+    } catch (error) {
+      bb.log.warn(
+        `failed to persist execution override on ${threadId}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 
   /**
