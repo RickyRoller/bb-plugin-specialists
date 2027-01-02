@@ -37,6 +37,24 @@ Each specialist also has a permission mode: `full` (the default), `auto`, or
 `accept-edits`. It sets what the specialist's thread may do without asking. Set
 it in the dialog's **Permissions** picker or with `--permission-mode`.
 
+## Specialist groups and shared base prompts
+
+Specialists can be organized into named **groups** (for example, `Critics`) that
+appear in their own sections on the Specialists page and share a `basePrompt`.
+
+- Groups are global and can hold both global and project-scoped specialists.
+- On every handoff (`specialist_handoff` tool, `bb specialists handoff`, and the
+  `specialists_handoff` / `specialists_handoff_keyed` RPCs used by Sages), a
+  non-empty group `basePrompt` is prepended before the specialist's own `prompt`,
+  separated by `\n\n---\n\n`.
+- Updating a group's `basePrompt` takes effect immediately on all subsequent
+  handoffs for its members.
+- Deleting a group never deletes its member specialists; they are ungrouped.
+- Manage groups on the Specialists page (**New group**) or via the CLI:
+  `bb specialists group list|show|add|update|remove`, and assign specialists
+  with `--group <id-or-name>` / `--clear-group` on `add` / `update`. Inspect the
+  composed prompt with `bb specialists show <name> --effective-prompt`.
+
 ## Project-scoped specialists
 
 A specialist is global by default (available in every project), or can be scoped

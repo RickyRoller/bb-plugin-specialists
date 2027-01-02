@@ -105,6 +105,7 @@ test("specialists_save stores provider-specific reasoning levels, trimmed", asyn
           permissionMode: "full",
           hostId: null,
           projectId: null,
+          groupId: null,
         },
       ]);
     }

@@ -12,7 +12,7 @@ import {
   useRpc,
 } from "@get-bb/plugin-sdk/app";
 import type { ExperimentalProviderModelPickerValue } from "@get-bb/plugin-sdk/app";
-import type { rpcContract, Specialist } from "./server";
+import type { rpcContract, Specialist, SpecialistGroup } from "./server";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -33,11 +33,13 @@ function errorMessage(cause: unknown): string {
 function useSpecialists() {
   const rpc = useRpc<typeof rpcContract>();
   const [specialists, setSpecialists] = useState<Specialist[] | null>(null);
+  const [groups, setGroups] = useState<SpecialistGroup[]>([]);
   const [error, setError] = useState<string | null>(null);
   const refetch = useCallback(() => {
-    rpc.call("specialists_list").then(
-      (result) => {
-        setSpecialists(result.specialists);
+    Promise.all([rpc.call("specialists_list"), rpc.call("groups_list")]).then(
+      ([specialistsResult, groupsResult]) => {
+        setSpecialists(specialistsResult.specialists);
+        setGroups(groupsResult.groups);
         setError(null);
       },
       (cause: unknown) => setError(errorMessage(cause)),
@@ -47,7 +49,7 @@ function useSpecialists() {
     refetch();
   }, [refetch]);
   useRealtime("specialists-changed", refetch);
-  return { rpc, specialists, error, setError, refetch };
+  return { rpc, specialists, groups, error, setError, refetch };
 }
 
 type Machine = { id: string; name: string };
@@ -110,12 +112,175 @@ function Field({
   );
 }
 
-/** `editing` is the specialist being changed, or null for a new one. */
-function SpecialistDialog({
+/** `editing` is the group being changed, or null for a new one. */
+function GroupDialog({
   editing,
   onClose,
 }: {
+  editing: SpecialistGroup | null;
+  onClose: () => void;
+}) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [name, setName] = useState(editing?.name ?? "");
+  const [description, setDescription] = useState(editing?.description ?? "");
+  const [basePrompt, setBasePrompt] = useState(editing?.basePrompt ?? "");
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const cleanName = name.trim();
+  const canSave = cleanName !== "" && !pending;
+  const save = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!canSave) return;
+    setPending(true);
+    try {
+      await rpc.call("groups_save", {
+        group: {
+          ...(editing === null ? {} : { id: editing.id }),
+          name: cleanName,
+          description: description.trim(),
+          basePrompt: basePrompt.trim(),
+        },
+        replaces: editing === null ? null : editing.id,
+      });
+      onClose();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setPending(false);
+    }
+  };
+
+  return (
+    <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
+      <DialogContent className="sm:max-w-xl">
+        <form onSubmit={save} className="space-y-4">
+          <DialogHeader>
+            <DialogTitle>
+              {editing === null ? "New group" : `Edit ${editing.name}`}
+            </DialogTitle>
+            <DialogDescription>
+              Groups organize specialists into sections and share a base prompt
+              that is prepended to every member on handoff.
+            </DialogDescription>
+          </DialogHeader>
+          <Field label="Name" hint="Shown as the section heading (e.g. Critics).">
+            <Input
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              placeholder="Critics"
+              maxLength={64}
+              autoFocus={editing === null}
+            />
+          </Field>
+          <Field
+            label="Description"
+            hint="Optional summary shown under the group heading."
+          >
+            <Input
+              value={description}
+              onChange={(event) => setDescription(event.target.value)}
+              placeholder="Read-only domain critics sharing the review protocol"
+              maxLength={300}
+            />
+          </Field>
+          <Field
+            label="Shared base prompt"
+            hint="Prepended before each member specialist's own prompt on every handoff. Updates take effect immediately."
+          >
+            <textarea
+              value={basePrompt}
+              onChange={(event) => setBasePrompt(event.target.value)}
+              placeholder="Shared rules and protocol inherited by all specialists in this group…"
+              rows={9}
+              className="flex w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            />
+          </Field>
+          {error === null ? null : (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          )}
+          <DialogFooter>
+            <Button type="button" variant="ghost" onClick={onClose}>
+              Cancel
+            </Button>
+            <Button type="submit" disabled={!canSave}>
+              {editing === null ? "Create" : "Save"}
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function DeleteGroupDialog({
+  group,
+  memberCount,
+  onClose,
+  onConfirm,
+}: {
+  group: SpecialistGroup;
+  memberCount: number;
+  onClose: () => void;
+  onConfirm: () => Promise<void>;
+}) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const confirm = async () => {
+    setPending(true);
+    try {
+      await onConfirm();
+      onClose();
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setPending(false);
+    }
+  };
+  return (
+    <Dialog open onOpenChange={(open) => (open ? undefined : onClose())}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Delete group "{group.name}"?</DialogTitle>
+          <DialogDescription>
+            {memberCount === 1
+              ? "Its 1 specialist will not be deleted—it will be moved back to ungrouped."
+              : `Its ${memberCount} specialists will not be deleted—they will be moved back to ungrouped.`}
+          </DialogDescription>
+        </DialogHeader>
+        {error === null ? null : (
+          <p role="alert" className="text-sm text-destructive">
+            {error}
+          </p>
+        )}
+        <DialogFooter>
+          <Button type="button" variant="ghost" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            variant="destructive"
+            disabled={pending}
+            onClick={confirm}
+          >
+            Delete group
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+/** `editing` is the specialist being changed, or null for a new one. */
+function SpecialistDialog({
+  editing,
+  groups,
+  onClose,
+}: {
   editing: Specialist | null;
+  groups: SpecialistGroup[];
   onClose: () => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
@@ -135,10 +300,17 @@ function SpecialistDialog({
   const [projectId, setProjectId] = useState<string | null>(
     editing?.projectId ?? null,
   );
+  const [groupId, setGroupId] = useState<string | null>(
+    editing?.groupId ?? null,
+  );
   const machines = useMachines();
   const projects = useProjects();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const selectedGroup =
+    groupId === null
+      ? null
+      : (groups.find((each) => each.id === groupId) ?? null);
 
   // The picker needs a concrete starting value; ask the server for the
   // default model whenever this specialist has none yet.
@@ -180,6 +352,7 @@ function SpecialistDialog({
           permissionMode,
           hostId,
           projectId,
+          groupId,
         },
         replaces:
           editing === null
@@ -231,7 +404,11 @@ function SpecialistDialog({
           </Field>
           <Field
             label="Prompt"
-            hint="Standing instructions. The task it is handed is added after this."
+            hint={
+              selectedGroup !== null && selectedGroup.basePrompt.trim() !== ""
+                ? `Standing instructions. The "${selectedGroup.name}" group's shared base prompt is prepended automatically; the task is added after this.`
+                : "Standing instructions. The task it is handed is added after this."
+            }
           >
             <textarea
               value={prompt}
@@ -240,6 +417,31 @@ function SpecialistDialog({
               rows={9}
               className="flex w-full resize-y rounded-md border border-input bg-transparent px-3 py-2 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             />
+          </Field>
+          <Field
+            label="Group"
+            hint="Optional group for organizing specialists and sharing a base prompt across global or project-scoped members."
+          >
+            <select
+              value={groupId ?? ""}
+              onChange={(event) =>
+                setGroupId(
+                  event.target.value === "" ? null : event.target.value,
+                )
+              }
+              className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 text-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <option value="">None (ungrouped)</option>
+              {groups.map((group) => (
+                <option key={group.id} value={group.id}>
+                  {group.name}
+                </option>
+              ))}
+              {groupId !== null &&
+              !groups.some((group) => group.id === groupId) ? (
+                <option value={groupId}>{groupId} (missing)</option>
+              ) : null}
+            </select>
           </Field>
           <div className="space-y-1.5">
             <span className="block text-sm font-medium">Model</span>
@@ -341,11 +543,13 @@ function SpecialistDialog({
 function SpecialistRow({
   specialist,
   machineName,
+  scopeLabel,
   onEdit,
   onRemove,
 }: {
   specialist: Specialist;
   machineName: string | null;
+  scopeLabel?: string | null;
   onEdit: () => void;
   onRemove: () => void;
 }) {
@@ -355,6 +559,11 @@ function SpecialistRow({
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-baseline gap-x-2">
           <span className="font-medium">@{specialist.name}</span>
+          {scopeLabel === undefined || scopeLabel === null ? null : (
+            <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+              {scopeLabel}
+            </span>
+          )}
           <span className="font-mono text-xs text-muted-foreground">
             {specialist.model ?? "project default model"}
           </span>
@@ -393,35 +602,60 @@ function SpecialistRow({
 }
 
 function SpecialistsPage() {
-  const { rpc, specialists, error, setError } = useSpecialists();
+  const { rpc, specialists, groups, error, setError } = useSpecialists();
   const machines = useMachines();
   const projects = useProjects();
   // undefined: dialog closed. null: creating. Otherwise: editing that one.
   const [dialog, setDialog] = useState<Specialist | null | undefined>(
     undefined,
   );
+  const [groupDialog, setGroupDialog] = useState<
+    SpecialistGroup | null | undefined
+  >(undefined);
+  const [deletingGroup, setDeletingGroup] = useState<{
+    group: SpecialistGroup;
+    memberCount: number;
+  } | null>(null);
   const projectName = (id: string) =>
     projects.find((each) => each.id === id)?.name ?? id;
 
-  const groups: Array<{
+  const knownGroupIds = new Set(groups.map((each) => each.id));
+  const membersByGroup = new Map<string, Specialist[]>();
+  const ungroupedSpecialists: Specialist[] = [];
+  if (specialists !== null) {
+    for (const specialist of specialists) {
+      if (specialist.groupId !== null && knownGroupIds.has(specialist.groupId)) {
+        const bucket = membersByGroup.get(specialist.groupId) ?? [];
+        bucket.push(specialist);
+        membersByGroup.set(specialist.groupId, bucket);
+      } else {
+        ungroupedSpecialists.push(specialist);
+      }
+    }
+  }
+
+  const ungroupedSections: Array<{
     key: string;
     label: string | null;
     items: Specialist[];
   }> = [];
-  if (specialists !== null && specialists.length > 0) {
-    const globalItems = specialists.filter((each) => each.projectId === null);
+  if (ungroupedSpecialists.length > 0) {
+    const globalItems = ungroupedSpecialists.filter(
+      (each) => each.projectId === null,
+    );
     const byProject = new Map<string, Specialist[]>();
-    for (const specialist of specialists) {
+    for (const specialist of ungroupedSpecialists) {
       if (specialist.projectId === null) continue;
       const bucket = byProject.get(specialist.projectId) ?? [];
       bucket.push(specialist);
       byProject.set(specialist.projectId, bucket);
     }
     const hasScoped = byProject.size > 0;
+    const hasGroups = groups.length > 0;
     if (globalItems.length > 0) {
-      groups.push({
+      ungroupedSections.push({
         key: "global",
-        label: hasScoped ? "Global" : null,
+        label: hasScoped ? "Global" : hasGroups ? "Ungrouped" : null,
         items: globalItems,
       });
     }
@@ -429,13 +663,52 @@ function SpecialistsPage() {
       projectName(a).localeCompare(projectName(b)),
     );
     for (const [projectId, items] of sortedProjects) {
-      groups.push({
+      ungroupedSections.push({
         key: projectId,
         label: projectName(projectId),
         items,
       });
     }
   }
+
+  const renderRow = (specialist: Specialist, showScopeBadge: boolean) => (
+    <SpecialistRow
+      key={`${specialist.projectId ?? "global"}:${specialist.name}`}
+      specialist={specialist}
+      scopeLabel={
+        showScopeBadge
+          ? specialist.projectId === null
+            ? "Global"
+            : projectName(specialist.projectId)
+          : null
+      }
+      machineName={
+        specialist.hostId === null
+          ? null
+          : (machines.find((each) => each.id === specialist.hostId)?.name ??
+            specialist.hostId)
+      }
+      onEdit={() => setDialog(specialist)}
+      onRemove={() => {
+        rpc
+          .call("specialists_remove", {
+            name: specialist.name,
+            projectId: specialist.projectId,
+          })
+          .catch((cause: unknown) => setError(errorMessage(cause)));
+      }}
+    />
+  );
+
+  const handleDeleteGroup = (group: SpecialistGroup, memberCount: number) => {
+    if (memberCount > 0) {
+      setDeletingGroup({ group, memberCount });
+      return;
+    }
+    rpc
+      .call("groups_remove", { id: group.id })
+      .catch((cause: unknown) => setError(errorMessage(cause)));
+  };
 
   return (
     <div className="h-full min-h-0 flex-1 overflow-y-auto">
@@ -447,10 +720,16 @@ function SpecialistsPage() {
             and the thread hands that work to a new thread running the
             specialist's prompt and model.
           </p>
-          <Button className="shrink-0" onClick={() => setDialog(null)}>
-            <Icon name="Plus" className="size-4" />
-            New
-          </Button>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button variant="outline" onClick={() => setGroupDialog(null)}>
+              <Icon name="Plus" className="size-4" />
+              New group
+            </Button>
+            <Button onClick={() => setDialog(null)}>
+              <Icon name="Plus" className="size-4" />
+              New
+            </Button>
+          </div>
         </div>
         {error === null ? null : (
           <p role="alert" className="mt-3 text-sm text-destructive">
@@ -465,7 +744,7 @@ function SpecialistsPage() {
             >
               Loading specialists…
             </div>
-          ) : specialists.length === 0 ? (
+          ) : specialists.length === 0 && groups.length === 0 ? (
             <div
               role="status"
               className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-sm text-muted-foreground"
@@ -473,41 +752,85 @@ function SpecialistsPage() {
               No specialists yet. Create one to @mention it.
             </div>
           ) : (
-            groups.map((group) => (
-              <section key={group.key} className="space-y-1.5">
-                {group.label === null ? null : (
-                  <h2 className="px-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-                    {group.label}
-                  </h2>
-                )}
-                <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card px-4">
-                  {group.items.map((specialist) => (
-                    <SpecialistRow
-                      key={`${specialist.projectId ?? "global"}:${specialist.name}`}
-                      specialist={specialist}
-                      machineName={
-                        specialist.hostId === null
-                          ? null
-                          : (machines.find(
-                              (each) => each.id === specialist.hostId,
-                            )?.name ?? specialist.hostId)
-                      }
-                      onEdit={() => setDialog(specialist)}
-                      onRemove={() => {
-                        rpc
-                          .call("specialists_remove", {
-                            name: specialist.name,
-                            projectId: specialist.projectId,
-                          })
-                          .catch((cause: unknown) =>
-                            setError(errorMessage(cause)),
-                          );
-                      }}
-                    />
-                  ))}
-                </ul>
-              </section>
-            ))
+            <>
+              {groups.map((group) => {
+                const members = membersByGroup.get(group.id) ?? [];
+                const hasMixedOrScoped = members.some(
+                  (each) => each.projectId !== null,
+                );
+                return (
+                  <section key={`group:${group.id}`} className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 px-1">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                            {group.name}
+                          </h2>
+                          {group.basePrompt.trim() === "" ? null : (
+                            <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                              Shared prompt
+                            </span>
+                          )}
+                        </div>
+                        {group.description === "" ? null : (
+                          <p className="mt-0.5 text-xs text-muted-foreground">
+                            {group.description}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 items-center gap-0.5">
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="size-7 text-muted-foreground hover:text-foreground"
+                          aria-label={`Edit group ${group.name}`}
+                          onClick={() => setGroupDialog(group)}
+                        >
+                          <Icon name="Edit" className="size-3.5" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="size-7 text-muted-foreground hover:text-foreground"
+                          aria-label={`Delete group ${group.name}`}
+                          onClick={() =>
+                            handleDeleteGroup(group, members.length)
+                          }
+                        >
+                          <Icon name="Trash2" className="size-3.5" />
+                        </Button>
+                      </div>
+                    </div>
+                    {members.length === 0 ? (
+                      <div className="rounded-lg border border-dashed border-border px-4 py-3 text-xs text-muted-foreground">
+                        No specialists in this group yet. Edit a specialist to
+                        assign it here.
+                      </div>
+                    ) : (
+                      <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card px-4">
+                        {members.map((specialist) =>
+                          renderRow(specialist, hasMixedOrScoped),
+                        )}
+                      </ul>
+                    )}
+                  </section>
+                );
+              })}
+              {ungroupedSections.map((section) => (
+                <section key={section.key} className="space-y-1.5">
+                  {section.label === null ? null : (
+                    <h2 className="px-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+                      {section.label}
+                    </h2>
+                  )}
+                  <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border bg-card px-4">
+                    {section.items.map((specialist) =>
+                      renderRow(specialist, false),
+                    )}
+                  </ul>
+                </section>
+              ))}
+            </>
           )}
         </div>
       </div>
@@ -515,7 +838,25 @@ function SpecialistsPage() {
         <SpecialistDialog
           key={`${dialog?.projectId ?? "global"}:${dialog?.name ?? ""}`}
           editing={dialog}
+          groups={groups}
           onClose={() => setDialog(undefined)}
+        />
+      )}
+      {groupDialog === undefined ? null : (
+        <GroupDialog
+          key={groupDialog?.id ?? "__new__"}
+          editing={groupDialog}
+          onClose={() => setGroupDialog(undefined)}
+        />
+      )}
+      {deletingGroup === null ? null : (
+        <DeleteGroupDialog
+          group={deletingGroup.group}
+          memberCount={deletingGroup.memberCount}
+          onClose={() => setDeletingGroup(null)}
+          onConfirm={async () => {
+            await rpc.call("groups_remove", { id: deletingGroup.group.id });
+          }}
         />
       )}
     </div>

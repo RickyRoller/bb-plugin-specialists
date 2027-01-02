@@ -36,6 +36,30 @@ const nameSchema = z
     "Name must be 1-32 lowercase letters, digits, or dashes",
   );
 
+/** Lowercase slug id for a specialist group (e.g. "critics"). */
+const groupIdSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^[a-z0-9][a-z0-9-]{0,31}$/u,
+    "Group id must be 1-32 lowercase letters, digits, or dashes",
+  );
+
+const specialistGroupSchema = z.object({
+  id: groupIdSchema,
+  name: z.string().trim().min(1, "Group name is required").max(64),
+  description: z.string().trim().max(300).default(""),
+  basePrompt: z.string().trim().max(50_000).default(""),
+});
+export type SpecialistGroup = z.infer<typeof specialistGroupSchema>;
+
+const specialistGroupInputSchema = z.object({
+  id: groupIdSchema.optional(),
+  name: z.string().trim().min(1, "Group name is required").max(64),
+  description: z.string().trim().max(300).default(""),
+  basePrompt: z.string().trim().max(50_000).default(""),
+});
+
 const specialistSchema = z.object({
   name: nameSchema,
   description: z.string().trim().max(300),
@@ -51,6 +75,8 @@ const specialistSchema = z.object({
   hostId: z.string().min(1).nullable().default(null),
   // The project this specialist is scoped to. null means global (all projects).
   projectId: z.string().min(1).nullable().default(null),
+  // Optional specialist group id; inherits the group's shared basePrompt.
+  groupId: groupIdSchema.nullable().default(null),
 });
 export type Specialist = z.infer<typeof specialistSchema>;
 
@@ -148,6 +174,24 @@ export const rpcContract = defineRpcContract({
     }),
     output: z.object({ removed: z.boolean() }),
   },
+  groups_list: {
+    input: z.null(),
+    output: z.object({ groups: z.array(specialistGroupSchema) }),
+  },
+  groups_save: {
+    input: z.object({
+      group: specialistGroupInputSchema,
+      replaces: z.string().nullable(),
+    }),
+    output: specialistGroupSchema,
+  },
+  groups_remove: {
+    input: z.object({ id: z.string() }),
+    output: z.object({
+      removed: z.boolean(),
+      ungroupedCount: z.number().int().nonnegative(),
+    }),
+  },
   // For other plugins: hands work to a specialist in a thread with no
   // parent. The caller tracks the returned thread and reads its result.
   specialists_handoff: {
@@ -198,6 +242,35 @@ const MAX_TASK_CHARS = 100_000;
 
 function normalizeName(raw: string): string {
   return raw.trim().replace(/^[@!]/u, "").toLowerCase();
+}
+
+function slugifyGroupId(raw: string): string {
+  const slug = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gu, "-")
+    .replace(/^-+|-+$/gu, "")
+    .slice(0, 32)
+    .replace(/-+$/gu, "");
+  return slug;
+}
+
+/**
+ * Composes a specialist's effective standing prompt from its group's shared
+ * `basePrompt` (if any) and the specialist's own `prompt`.
+ *
+ * Order: group `basePrompt` first, separated by `\n\n---\n\n`, then the
+ * specialist's own `prompt`. When the specialist has no group or the group's
+ * `basePrompt` is empty, returns the specialist's own `prompt` unchanged.
+ */
+export function composeSpecialistPrompt(
+  specialist: Pick<Specialist, "prompt">,
+  group: Pick<SpecialistGroup, "basePrompt"> | null = null,
+): string {
+  const own = specialist.prompt.trim();
+  const base = group?.basePrompt.trim() ?? "";
+  if (base === "") return own;
+  return [base, "---", own].join("\n\n");
 }
 
 /**
@@ -302,6 +375,7 @@ function handoffPrompt(
   requestedBy: string | null = null,
   machineName: string | null = null,
   projectName: string | null = null,
+  group: SpecialistGroup | null = null,
 ): string {
   const requester =
     parentThreadId !== null ? `Thread ${parentThreadId}` : (requestedBy ?? "A user");
@@ -314,7 +388,7 @@ function handoffPrompt(
           ? `Thread ${parentThreadId} handed you the task below. You share its workspace, so its files and uncommitted changes are visible to you.`
           : `${requestedBy ?? "A user"} handed you the task below.`;
   return [
-    specialist.prompt,
+    composeSpecialistPrompt(specialist, group),
     "---",
     `You are the "${specialist.name}" specialist. ${from} You have none of the requester's conversation history: work from the task and the workspace. End with one final message that states your result in full, because that message is what gets reported back.`,
     SPECIALIST_UNATTENDED_INSTRUCTIONS,
@@ -366,6 +440,119 @@ export default async function plugin(bb: BbPluginApi) {
         `could not set notifications to ${level} on ${threadId}: ${cause instanceof Error ? cause.message : String(cause)}`,
       );
     }
+  }
+
+  async function readGroups(): Promise<SpecialistGroup[]> {
+    const stored = (await bb.storage.kv.get<unknown>("specialistGroups")) ?? [];
+    if (!Array.isArray(stored)) return [];
+    return stored.flatMap((row) => {
+      const parsed = specialistGroupSchema.safeParse(row);
+      return parsed.success ? [parsed.data] : [];
+    });
+  }
+  async function writeGroups(groups: SpecialistGroup[]): Promise<void> {
+    await bb.storage.kv.set("specialistGroups", groups);
+    bb.realtime.publish(SPECIALISTS_CHANGED, { groupCount: groups.length });
+  }
+  async function findGroup(raw: string): Promise<SpecialistGroup | null> {
+    const trimmed = raw.trim();
+    if (trimmed === "") return null;
+    const groups = await readGroups();
+    const byId = groups.find((each) => each.id === trimmed.toLowerCase());
+    if (byId !== undefined) return byId;
+    const needle = trimmed.toLowerCase();
+    return groups.find((each) => each.name.toLowerCase() === needle) ?? null;
+  }
+  async function resolveGroup(raw: string): Promise<SpecialistGroup> {
+    const group = await findGroup(raw);
+    if (group !== null) return group;
+    const groups = await readGroups();
+    const available = groups.map((each) => `${each.name} (${each.id})`).join(", ");
+    throw new Error(
+      available === ""
+        ? `No specialist group "${raw}". None are set up yet.`
+        : `No specialist group "${raw}". Available: ${available}.`,
+    );
+  }
+  async function saveGroup(
+    input: z.infer<typeof specialistGroupInputSchema>,
+    replaces: string | null,
+  ): Promise<SpecialistGroup> {
+    const groups = await readGroups();
+    const index =
+      replaces === null
+        ? -1
+        : groups.findIndex((each) => each.id === replaces.trim().toLowerCase());
+    if (replaces !== null && index === -1) {
+      throw new Error(`No specialist group with id "${replaces}".`);
+    }
+    const derivedId =
+      input.id ??
+      (index !== -1 ? groups[index]!.id : slugifyGroupId(input.name));
+    const parsed = specialistGroupSchema.safeParse({
+      id: derivedId,
+      name: input.name,
+      description: input.description,
+      basePrompt: input.basePrompt,
+    });
+    if (!parsed.success) {
+      throw new Error(
+        parsed.error.issues[0]?.message ??
+          "Invalid specialist group (name must contain letters or digits)",
+      );
+    }
+    const next = parsed.data;
+    const idClash = groups.find((each, i) => i !== index && each.id === next.id);
+    if (idClash !== undefined) {
+      throw new Error(`A specialist group with id "${next.id}" already exists`);
+    }
+    const nameClash = groups.find(
+      (each, i) =>
+        i !== index && each.name.toLowerCase() === next.name.toLowerCase(),
+    );
+    if (nameClash !== undefined) {
+      throw new Error(
+        `A specialist group named "${nameClash.name}" already exists`,
+      );
+    }
+    const previousId = index === -1 ? null : groups[index]!.id;
+    if (index === -1) groups.push(next);
+    else groups[index] = next;
+    await writeGroups(groups);
+    if (previousId !== null && previousId !== next.id) {
+      const specialists = await readSpecialists();
+      let updatedAny = false;
+      const migrated = specialists.map((each) => {
+        if (each.groupId !== previousId) return each;
+        updatedAny = true;
+        return { ...each, groupId: next.id };
+      });
+      if (updatedAny) await writeSpecialists(migrated);
+    }
+    return next;
+  }
+  async function removeGroup(
+    rawId: string,
+  ): Promise<{ removed: boolean; ungroupedCount: number }> {
+    const id = rawId.trim().toLowerCase();
+    const groups = await readGroups();
+    const remaining = groups.filter((each) => each.id !== id);
+    if (remaining.length === groups.length) {
+      return { removed: false, ungroupedCount: 0 };
+    }
+    // Never delete member specialists when removing a group; ungroup them instead.
+    const specialists = await readSpecialists();
+    let ungroupedCount = 0;
+    const ungrouped = specialists.map((each) => {
+      if (each.groupId !== id) return each;
+      ungroupedCount += 1;
+      return { ...each, groupId: null };
+    });
+    if (ungroupedCount > 0) {
+      await writeSpecialists(ungrouped);
+    }
+    await writeGroups(remaining);
+    return { removed: true, ungroupedCount };
   }
 
   async function readSpecialists(): Promise<Specialist[]> {
@@ -423,6 +610,13 @@ export default async function plugin(bb: BbPluginApi) {
     specialist: Specialist,
     replaces: string | SpecialistRef | null,
   ): Promise<Specialist> {
+    if (specialist.groupId !== null) {
+      const group = await findGroup(specialist.groupId);
+      if (group === null) {
+        throw new Error(`No specialist group "${specialist.groupId}"`);
+      }
+      specialist = { ...specialist, groupId: group.id };
+    }
     const specialists = await readSpecialists();
     let index = -1;
     if (replaces !== null) {
@@ -596,6 +790,10 @@ export default async function plugin(bb: BbPluginApi) {
                   }
                 : { type: "unmanaged" as const, path: null },
         };
+    const group =
+      specialist.groupId === null
+        ? null
+        : await findGroup(specialist.groupId);
     args.beforeSpawn?.();
     const thread = await bb.sdk.threads.spawn({
       projectId,
@@ -625,12 +823,14 @@ export default async function plugin(bb: BbPluginApi) {
         args.requestedBy ?? null,
         crossMachine ? machine.name : null,
         otherProject?.name ?? null,
+        group,
       ),
       pluginMetadata: {
         specialist: specialist.name,
         ...(specialist.projectId === null
           ? {}
           : { specialistProjectId: specialist.projectId }),
+        ...(group === null ? {} : { specialistGroupId: group.id }),
         ...(machine === null ? {} : { hostId: machine.id }),
         ...(args.handoffKey === undefined
           ? {}
@@ -967,6 +1167,9 @@ export default async function plugin(bb: BbPluginApi) {
     specialists_remove: async ({ name, projectId }) => ({
       removed: await removeSpecialist(name, projectId),
     }),
+    groups_list: async () => ({ groups: await readGroups() }),
+    groups_save: ({ group, replaces }) => saveGroup(group, replaces),
+    groups_remove: ({ id }) => removeGroup(id),
     specialists_handoff: async ({
       specialist: name,
       task,
@@ -1467,6 +1670,21 @@ export default async function plugin(bb: BbPluginApi) {
       });
     }
   }
+  async function requireGroup(raw: string): Promise<SpecialistGroup> {
+    try {
+      return await resolveGroup(raw);
+    } catch (cause) {
+      throw new PluginCliError(cause instanceof Error ? cause.message : String(cause), {
+        code: "group_not_found",
+        hint: "Run `bb specialists group list` to see available groups.",
+      });
+    }
+  }
+  async function groupLabel(groupId: string | null): Promise<string> {
+    if (groupId === null) return "none";
+    const group = await findGroup(groupId);
+    return group === null ? `${groupId} (missing)` : `${group.name} (${group.id})`;
+  }
   const nameArg = {
     name: "name",
     description: "Specialist name (a leading @ is ignored)",
@@ -1493,10 +1711,14 @@ export default async function plugin(bb: BbPluginApi) {
               type: "boolean",
               description: "Show all specialists across global and every project",
             },
+            group: {
+              type: "string",
+              description: "Only show specialists in this group (id or name)",
+            },
             json: jsonOption,
           },
           async run(input, ctx) {
-            const { project, global: globalOnly, all } = input.options;
+            const { project, global: globalOnly, all, group: rawGroup } = input.options;
             const filterCount =
               (project !== undefined ? 1 : 0) +
               (globalOnly === true ? 1 : 0) +
@@ -1525,9 +1747,17 @@ export default async function plugin(bb: BbPluginApi) {
             } else {
               specialists = stored;
             }
+            if (rawGroup !== undefined) {
+              const targetGroup = await requireGroup(rawGroup);
+              specialists = specialists.filter(
+                (each) => each.groupId === targetGroup.id,
+              );
+            }
             if (input.options.json) {
               return { exitCode: 0, stdout: JSON.stringify(specialists) };
             }
+            const groups = await readGroups();
+            const groupNameById = new Map(groups.map((g) => [g.id, g.name]));
             return {
               exitCode: 0,
               stdout:
@@ -1536,6 +1766,10 @@ export default async function plugin(bb: BbPluginApi) {
                   : (
                       await Promise.all(
                         specialists.map(async (each) => {
+                          const groupPrefix =
+                            each.groupId === null
+                              ? ""
+                              : `group: ${groupNameById.get(each.groupId) ?? each.groupId}, `;
                           const scope =
                             each.projectId === null
                               ? ""
@@ -1544,7 +1778,7 @@ export default async function plugin(bb: BbPluginApi) {
                             each.hostId === null
                               ? ""
                               : `, on ${await machineLabel(each.hostId)}`;
-                          return `@${each.name}  [${scope}${describeModel(each)}, ${each.permissionMode}${machine}]  ${each.description}`;
+                          return `@${each.name}  [${groupPrefix}${scope}${describeModel(each)}, ${each.permissionMode}${machine}]  ${each.description}`;
                         }),
                       )
                     ).join("\n"),
@@ -1563,6 +1797,12 @@ export default async function plugin(bb: BbPluginApi) {
               type: "boolean",
               description: "Select the global specialist",
             },
+            "effective-prompt": {
+              type: "boolean",
+              aliases: ["composed"],
+              description:
+                "Show the effective prompt composed with the specialist's group base prompt",
+            },
             json: jsonOption,
           },
           async run(input, ctx) {
@@ -1571,20 +1811,35 @@ export default async function plugin(bb: BbPluginApi) {
               global: input.options.global,
               ctxProjectId: ctx.projectId,
             });
+            const group =
+              specialist.groupId === null
+                ? null
+                : await findGroup(specialist.groupId);
+            const showEffective = input.options["effective-prompt"] === true;
+            const effectivePrompt = composeSpecialistPrompt(specialist, group);
+            if (input.options.json) {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify(
+                  showEffective
+                    ? { ...specialist, effectivePrompt }
+                    : specialist,
+                ),
+              };
+            }
             return {
               exitCode: 0,
-              stdout: input.options.json
-                ? JSON.stringify(specialist)
-                : [
-                    `@${specialist.name}`,
-                    `Scope: ${await projectLabel(specialist.projectId)}`,
-                    `Description: ${specialist.description}`,
-                    `Model: ${describeModel(specialist)}`,
-                    `Permissions: ${specialist.permissionMode}`,
-                    `Machine: ${await machineLabel(specialist.hostId)}`,
-                    "",
-                    specialist.prompt,
-                  ].join("\n"),
+              stdout: [
+                `@${specialist.name}`,
+                `Scope: ${await projectLabel(specialist.projectId)}`,
+                `Group: ${await groupLabel(specialist.groupId)}`,
+                `Description: ${specialist.description}`,
+                `Model: ${describeModel(specialist)}`,
+                `Permissions: ${specialist.permissionMode}`,
+                `Machine: ${await machineLabel(specialist.hostId)}`,
+                "",
+                showEffective ? effectivePrompt : specialist.prompt,
+              ].join("\n"),
             };
           },
         }),
@@ -1639,6 +1894,11 @@ export default async function plugin(bb: BbPluginApi) {
               description:
                 "Project id or name to scope this specialist to (see `bb project list`); omit for global",
             },
+            group: {
+              type: "string",
+              description:
+                "Specialist group id or name (see `bb specialists group list`); omit for ungrouped",
+            },
             json: jsonOption,
           },
           async run(input) {
@@ -1650,6 +1910,10 @@ export default async function plugin(bb: BbPluginApi) {
               input.options.project === undefined
                 ? null
                 : await requireProject(input.options.project);
+            const group =
+              input.options.group === undefined
+                ? null
+                : await requireGroup(input.options.group);
             const parsed = specialistSchema.safeParse({
               name: normalizeName(input.positionals.name),
               description: input.options.description,
@@ -1660,6 +1924,7 @@ export default async function plugin(bb: BbPluginApi) {
               permissionMode: input.options["permission-mode"],
               hostId: machine?.id ?? null,
               projectId: project?.id ?? null,
+              groupId: group?.id ?? null,
             });
             if (!parsed.success) {
               throw new PluginCliError(
@@ -1681,11 +1946,13 @@ export default async function plugin(bb: BbPluginApi) {
             }
             const scopeSuffix =
               project === null ? "" : `, project ${project.name}`;
+            const groupSuffix =
+              group === null ? "" : `, group ${group.name}`;
             return {
               exitCode: 0,
               stdout: input.options.json
                 ? JSON.stringify(saved)
-                : `Saved @${saved.name} [${describeModel(saved)}${machine === null ? "" : `, on ${machine.name}`}${scopeSuffix}]`,
+                : `Saved @${saved.name} [${describeModel(saved)}${machine === null ? "" : `, on ${machine.name}`}${scopeSuffix}${groupSuffix}]`,
             };
           },
         }),
@@ -1774,6 +2041,15 @@ export default async function plugin(bb: BbPluginApi) {
               description:
                 "Clear the project scope so the specialist becomes global",
             },
+            group: {
+              type: "string",
+              description:
+                "Assign this specialist to a group (id or name, see `bb specialists group list`)",
+            },
+            "clear-group": {
+              type: "boolean",
+              description: "Remove this specialist from its group",
+            },
             json: jsonOption,
           },
           async run(input, ctx) {
@@ -1789,6 +2065,7 @@ export default async function plugin(bb: BbPluginApi) {
               model,
               machine: rawMachine,
               project: rawProject,
+              group: rawGroup,
             } = input.options;
             const rawReasoningLevel = input.options["reasoning-level"];
             const permissionMode = input.options["permission-mode"];
@@ -1798,6 +2075,7 @@ export default async function plugin(bb: BbPluginApi) {
               input.options["clear-reasoning-level"] === true;
             const clearMachine = input.options["clear-machine"] === true;
             const clearProject = input.options["clear-project"] === true;
+            const clearGroup = input.options["clear-group"] === true;
 
             if (provider !== undefined && clearProvider) {
               throw new PluginCliError(
@@ -1829,6 +2107,12 @@ export default async function plugin(bb: BbPluginApi) {
                 { code: "invalid_value" },
               );
             }
+            if (rawGroup !== undefined && clearGroup) {
+              throw new PluginCliError(
+                "Cannot combine --group with --clear-group.",
+                { code: "invalid_value" },
+              );
+            }
 
             const hasChange =
               rename !== undefined ||
@@ -1840,15 +2124,17 @@ export default async function plugin(bb: BbPluginApi) {
               permissionMode !== undefined ||
               rawMachine !== undefined ||
               rawProject !== undefined ||
+              rawGroup !== undefined ||
               clearProvider ||
               clearModel ||
               clearReasoningLevel ||
               clearMachine ||
-              clearProject;
+              clearProject ||
+              clearGroup;
             if (!hasChange) {
               throw new PluginCliError("No changes specified.", {
                 code: "invalid_value",
-                hint: "Pass at least one option to update (e.g. --prompt, --description, --model, --rename, --project).",
+                hint: "Pass at least one option to update (e.g. --prompt, --description, --model, --rename, --project, --group).",
               });
             }
 
@@ -1860,6 +2146,8 @@ export default async function plugin(bb: BbPluginApi) {
               rawProject === undefined
                 ? null
                 : await requireProject(rawProject);
+            const resolvedGroup =
+              rawGroup === undefined ? null : await requireGroup(rawGroup);
             const nextProviderId = clearProvider
               ? null
               : provider === undefined
@@ -1888,6 +2176,11 @@ export default async function plugin(bb: BbPluginApi) {
               : resolvedProject !== null
                 ? resolvedProject.id
                 : existing.projectId;
+            const nextGroupId = clearGroup
+              ? null
+              : resolvedGroup !== null
+                ? resolvedGroup.id
+                : existing.groupId;
 
             const parsed = specialistSchema.safeParse({
               name: rename === undefined ? existing.name : normalizeName(rename),
@@ -1903,6 +2196,7 @@ export default async function plugin(bb: BbPluginApi) {
                   : permissionMode,
               hostId: nextHostId,
               projectId: nextProjectId,
+              groupId: nextGroupId,
             });
             if (!parsed.success) {
               throw new PluginCliError(
@@ -1932,6 +2226,10 @@ export default async function plugin(bb: BbPluginApi) {
               saved.projectId === null
                 ? ""
                 : `, project ${resolvedProject?.name ?? (await projectLabel(saved.projectId))}`;
+            const groupSuffix =
+              saved.groupId === null
+                ? ""
+                : `, group ${resolvedGroup?.name ?? (await findGroup(saved.groupId))?.name ?? saved.groupId}`;
             const label =
               saved.name === existing.name
                 ? `@${saved.name}`
@@ -1940,7 +2238,7 @@ export default async function plugin(bb: BbPluginApi) {
               exitCode: 0,
               stdout: input.options.json
                 ? JSON.stringify(saved)
-                : `Updated ${label} [${describeModel(saved)}${machineSuffix}${scopeSuffix}]`,
+                : `Updated ${label} [${describeModel(saved)}${machineSuffix}${scopeSuffix}${groupSuffix}]`,
             };
           },
         }),
@@ -2087,6 +2385,269 @@ export default async function plugin(bb: BbPluginApi) {
                     ...execution,
                   })
                 : handoffReceipt(specialist, threadId, execution),
+            };
+          },
+        }),
+        "group list": cliCommand({
+          summary: "List specialist groups",
+          options: { json: jsonOption },
+          async run(input) {
+            const groups = await readGroups();
+            if (input.options.json) {
+              return { exitCode: 0, stdout: JSON.stringify(groups) };
+            }
+            if (groups.length === 0) {
+              return {
+                exitCode: 0,
+                stdout:
+                  "No specialist groups. Add one on the Specialists page or with `bb specialists group add`.",
+              };
+            }
+            const specialists = await readSpecialists();
+            const counts = new Map<string, number>();
+            for (const specialist of specialists) {
+              if (specialist.groupId === null) continue;
+              counts.set(
+                specialist.groupId,
+                (counts.get(specialist.groupId) ?? 0) + 1,
+              );
+            }
+            return {
+              exitCode: 0,
+              stdout: groups
+                .map((group) => {
+                  const count = counts.get(group.id) ?? 0;
+                  const memberText = `${count} ${count === 1 ? "specialist" : "specialists"}`;
+                  const promptTag =
+                    group.basePrompt === "" ? "" : ", base prompt";
+                  const desc =
+                    group.description === "" ? "" : `  ${group.description}`;
+                  return `${group.name} (${group.id})  [${memberText}${promptTag}]${desc}`;
+                })
+                .join("\n"),
+            };
+          },
+        }),
+        "group show": cliCommand({
+          summary: "Show one specialist group, including its base prompt and members",
+          positionals: [
+            {
+              name: "group",
+              description: "Group id or name",
+              required: true,
+            },
+          ],
+          options: { json: jsonOption },
+          async run(input) {
+            const group = await requireGroup(input.positionals.group);
+            const members = (await readSpecialists()).filter(
+              (each) => each.groupId === group.id,
+            );
+            if (input.options.json) {
+              return {
+                exitCode: 0,
+                stdout: JSON.stringify({
+                  ...group,
+                  members: members.map((each) => ({
+                    name: each.name,
+                    projectId: each.projectId,
+                  })),
+                }),
+              };
+            }
+            const memberNames =
+              members.length === 0
+                ? "none"
+                : members.map((each) => `@${each.name}`).join(", ");
+            return {
+              exitCode: 0,
+              stdout: [
+                `${group.name} (${group.id})`,
+                `Description: ${group.description || "(none)"}`,
+                `Members: ${memberNames}`,
+                "",
+                group.basePrompt || "(no base prompt)",
+              ].join("\n"),
+            };
+          },
+        }),
+        "group add": cliCommand({
+          summary: "Create a specialist group with an optional shared base prompt",
+          positionals: [
+            {
+              name: "name",
+              description: "Display name for the group (e.g. Critics)",
+              required: true,
+            },
+          ],
+          options: {
+            id: {
+              type: "string",
+              description:
+                "Optional lowercase slug id (defaults to a slug derived from the name)",
+            },
+            description: {
+              type: "string",
+              description: "One line on what this group is for (max 300 chars)",
+              default: "",
+            },
+            prompt: {
+              type: "string",
+              aliases: ["base-prompt"],
+              description:
+                "Shared base prompt prepended to every specialist in this group",
+              default: "",
+            },
+            json: jsonOption,
+          },
+          async run(input) {
+            let saved: SpecialistGroup;
+            try {
+              saved = await saveGroup(
+                {
+                  ...(input.options.id === undefined
+                    ? {}
+                    : { id: input.options.id.trim().toLowerCase() }),
+                  name: input.positionals.name,
+                  description: input.options.description,
+                  basePrompt: input.options.prompt,
+                },
+                null,
+              );
+            } catch (cause) {
+              const message =
+                cause instanceof Error ? cause.message : String(cause);
+              throw new PluginCliError(message, {
+                code: /already exists/i.test(message)
+                  ? "already_exists"
+                  : "invalid_value",
+              });
+            }
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(saved)
+                : `Created group "${saved.name}" (${saved.id})`,
+            };
+          },
+        }),
+        "group update": cliCommand({
+          summary:
+            "Update an existing specialist group in place (omitted fields stay as they are)",
+          positionals: [
+            {
+              name: "group",
+              description: "Group id or name",
+              required: true,
+            },
+          ],
+          options: {
+            rename: {
+              type: "string",
+              aliases: ["name"],
+              description: "New display name for the group",
+            },
+            description: {
+              type: "string",
+              description:
+                'One line on what this group is for (max 300 chars; pass "" to clear)',
+            },
+            prompt: {
+              type: "string",
+              aliases: ["base-prompt"],
+              description:
+                "Shared base prompt prepended to every specialist in this group",
+            },
+            "clear-prompt": {
+              type: "boolean",
+              aliases: ["clear-base-prompt"],
+              description: "Clear the group's shared base prompt",
+            },
+            json: jsonOption,
+          },
+          async run(input) {
+            const existing = await requireGroup(input.positionals.group);
+            const { rename, description, prompt } = input.options;
+            const clearPrompt = input.options["clear-prompt"] === true;
+            if (prompt !== undefined && clearPrompt) {
+              throw new PluginCliError(
+                "Cannot combine --prompt with --clear-prompt.",
+                { code: "invalid_value" },
+              );
+            }
+            if (
+              rename === undefined &&
+              description === undefined &&
+              prompt === undefined &&
+              !clearPrompt
+            ) {
+              throw new PluginCliError("No changes specified.", {
+                code: "invalid_value",
+                hint: "Pass at least one option to update (e.g. --rename, --description, --prompt, --clear-prompt).",
+              });
+            }
+            let saved: SpecialistGroup;
+            try {
+              saved = await saveGroup(
+                {
+                  id: existing.id,
+                  name: rename === undefined ? existing.name : rename,
+                  description:
+                    description === undefined
+                      ? existing.description
+                      : description,
+                  basePrompt: clearPrompt
+                    ? ""
+                    : prompt === undefined
+                      ? existing.basePrompt
+                      : prompt,
+                },
+                existing.id,
+              );
+            } catch (cause) {
+              const message =
+                cause instanceof Error ? cause.message : String(cause);
+              throw new PluginCliError(message, {
+                code: /already exists/i.test(message)
+                  ? "already_exists"
+                  : "invalid_value",
+              });
+            }
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify(saved)
+                : `Updated group "${saved.name}" (${saved.id})`,
+            };
+          },
+        }),
+        "group remove": cliCommand({
+          summary: "Remove a specialist group (member specialists are ungrouped, never deleted)",
+          positionals: [
+            {
+              name: "group",
+              description: "Group id or name",
+              required: true,
+            },
+          ],
+          options: { json: jsonOption },
+          async run(input) {
+            const existing = await requireGroup(input.positionals.group);
+            const result = await removeGroup(existing.id);
+            const ungroupedSuffix =
+              result.ungroupedCount === 0
+                ? ""
+                : ` (ungrouped ${result.ungroupedCount} ${result.ungroupedCount === 1 ? "specialist" : "specialists"})`;
+            return {
+              exitCode: 0,
+              stdout: input.options.json
+                ? JSON.stringify({
+                    removed: result.removed,
+                    id: existing.id,
+                    name: existing.name,
+                    ungroupedCount: result.ungroupedCount,
+                  })
+                : `Removed group "${existing.name}" (${existing.id})${ungroupedSuffix}`,
             };
           },
         }),

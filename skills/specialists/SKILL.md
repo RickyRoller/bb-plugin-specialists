@@ -53,16 +53,28 @@ A mention is a request to delegate. Do not do the mentioned work yourself.
 ## Commands
 
 ```
-bb specialists list [--project <id-or-name>|--global|--all] [--json]
-bb specialists show <name> [--project <id-or-name>|--global] [--json]
-bb specialists add <name> --prompt <text> [--description <text>] [--provider <id>] [--model <id>] [--reasoning-level <level>] [--permission-mode full|auto|accept-edits] [--machine <id-or-name>] [--project <id-or-name>]
-bb specialists update <name> [--scope <id-or-name>] [--rename <new-name>] [--prompt <text>] [--description <text>] [--provider <id>|--clear-provider] [--model <id>|--clear-model] [--reasoning-level <level>|--clear-reasoning-level] [--permission-mode full|auto|accept-edits] [--machine <id-or-name>|--clear-machine] [--project <id-or-name>|--clear-project] [--json]
+bb specialists list [--project <id-or-name>|--global|--all] [--group <id-or-name>] [--json]
+bb specialists show <name> [--project <id-or-name>|--global] [--effective-prompt] [--json]
+bb specialists add <name> --prompt <text> [--description <text>] [--provider <id>] [--model <id>] [--reasoning-level <level>] [--permission-mode full|auto|accept-edits] [--machine <id-or-name>] [--project <id-or-name>] [--group <id-or-name>]
+bb specialists update <name> [--scope <id-or-name>] [--rename <new-name>] [--prompt <text>] [--description <text>] [--provider <id>|--clear-provider] [--model <id>|--clear-model] [--reasoning-level <level>|--clear-reasoning-level] [--permission-mode full|auto|accept-edits] [--machine <id-or-name>|--clear-machine] [--project <id-or-name>|--clear-project] [--group <id-or-name>|--clear-group] [--json]
 bb specialists remove <name> [--project <id-or-name>|--global]
 bb specialists handoff <name> --task <brief> [--provider <id>] [--model <id>] [--reasoning-level <level>] [--machine <id-or-name>] [--project <id-or-name>]
+
+bb specialists group list [--json]
+bb specialists group show <group> [--json]
+bb specialists group add <name> [--id <slug>] [--description <text>] [--prompt <text>] [--json]
+bb specialists group update <group> [--rename <name>] [--description <text>] [--prompt <text>|--clear-prompt] [--json]
+bb specialists group remove <group> [--json]
 ```
 
 - Names are lowercase letters, digits, and dashes, up to 32 characters. A
   leading `@` or `!` is ignored.
+- Specialists can belong to a **group** (`--group <id-or-name>`). Groups are
+  global and can hold both global and project-scoped specialists. When a group
+  has a shared `basePrompt`, it is prepended before each member specialist's
+  own prompt (separated by `\n\n---\n\n`) on every handoff. Removing a group
+  ungroups its members without deleting them. Use `show --effective-prompt` to
+  inspect the composed prompt.
 - Specialists can be global (default) or scoped to a single BB project with
   `--project <id-or-name>`. Names must be unique between global and any
   individual project, but two different projects may use the same specialist
